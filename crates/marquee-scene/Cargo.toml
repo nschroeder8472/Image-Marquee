@@ -1,0 +1,14 @@
+[package]
+name = "marquee-scene"
+description = "Scene document: schema, value objects, device catalog, patching, resolution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The domain crate. No rasterizer, no filesystem, no wasm-specific code —
+# it must stay cheap to compile for wasm32 and pure enough to unit test.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true

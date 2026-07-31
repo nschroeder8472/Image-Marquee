@@ -1,0 +1,15 @@
+[package]
+name = "marquee-cli"
+description = "The `marquee` command: render, validate, init, devices, fonts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "marquee"
+path = "src/main.rs"
+
+[dependencies]
+marquee-render = { path = "../marquee-render" }
+marquee-scene = { path = "../marquee-scene" }

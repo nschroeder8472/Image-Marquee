@@ -1,0 +1,35 @@
+[
+  {
+    "id": "iphone-6.9",
+    "label": "iPhone 6.9\" (PROVISIONAL — see docs/spec.md §13.7)",
+    "screen": { "w": 1320, "h": 2868 },
+    "bezel": { "width": 22.0, "color": "#0A0A0Aff", "cornerRadius": 96.0 },
+    "thickness": 26.0,
+    "cutout": {
+      "kind": "island",
+      "rect": { "x": 480.0, "y": 34.0, "w": 360.0, "h": 74.0 },
+      "cornerRadius": 37.0
+    },
+    "buttons": [
+      { "side": "left", "offset": 460.0, "length": 62.0 },
+      { "side": "left", "offset": 560.0, "length": 110.0 },
+      { "side": "left", "offset": 700.0, "length": 110.0 },
+      { "side": "right", "offset": 620.0, "length": 170.0 }
+    ],
+    "storeSizes": [{ "w": 1320, "h": 2868 }, { "w": 2868, "h": 1320 }]
+  },
+  {
+    "id": "ipad-13",
+    "label": "iPad 13\" (PROVISIONAL — see docs/spec.md §13.7)",
+    "screen": { "w": 2064, "h": 2752 },
+    "bezel": { "width": 40.0, "color": "#0A0A0Aff", "cornerRadius": 60.0 },
+    "thickness": 22.0,
+    "cutout": null,
+    "buttons": [
+      { "side": "top", "offset": 1500.0, "length": 120.0 },
+      { "side": "right", "offset": 260.0, "length": 100.0 },
+      { "side": "right", "offset": 400.0, "length": 100.0 }
+    ],
+    "storeSizes": [{ "w": 2064, "h": 2752 }, { "w": 2752, "h": 2064 }]
+  }
+]
