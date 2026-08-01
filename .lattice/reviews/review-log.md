@@ -1,5 +1,21 @@
 # Review Log
 
+## 2026-08-01 — marquee-cli, the driver (Phase 1, layer 4 of 4)
+- **Scope**: 13 new files in `marquee-cli` plus `marquee-render::bundled`; presentation and infrastructure, the whole layer a trust boundary
+- **Atoms**: clean-code, architecture, secure-coding, test-quality (no domain files, so DDD not loaded)
+- **Result**: 0 critical, 4 warning, 8 suggestion
+- **Key findings**: a typo'd `--devices` silently produced an empty plan, wrote nothing and exited 0 — verified, and the verb exists to gate CI; the symlink-escape test passed vacuously on Windows because `symlink_dir` needs privilege, so the one case lexical checks cannot catch had never run here; `attributed()` stamped `/output/{locale}/{device}`, which is not a pointer into the document — a recurrence of layer 1's §9.2 finding, one layer up; `fonts list` discarded the diagnostics that would name an unparseable font
+- **Strengths**: the path choke point held under attack — component-wise `starts_with`, nearest-existing-ancestor resolution so export paths work before they exist, and every document-supplied path routed through it including the constant `fonts/`. The end-to-end file earned itself immediately, catching `render` writing a full six-image set built on placeholder screenshots
+- **Resolution**: all 12 fixed same day, suite 442 → 444 green. An empty plan is now an error and unparseable `--devices`/`--locales` values are reported (verified: exit 1 where it was 0); the link test uses a Windows junction so it actually runs (6.96 s, was 0.00 s); `attributed()` puts the combination in the message and stamps `/output`, restoring §9.2; `fonts list` reports what it cannot parse; fonts are provisioned once per run rather than per locale × device; the atomic-write temporary carries the pid; `fonts add` exits 3 rather than 1
+
+## 2026-08-01 — marquee-render raster + encode (Phase 1, layer 3 of 4)
+- **Scope**: 8 new files (~2,100 lines), 4 modified, 1 moved; infrastructure plus application-layer touches in `fonts.rs`/`layout/`
+- **Atoms**: clean-code, architecture, secure-coding, test-quality (no domain files, so DDD not loaded)
+- **Result**: 1 critical, 8 warning, 6 suggestion
+- **Key findings**: `raster/glyphs.rs` traced outlines *before* raising the colour-glyph diagnostic, so a bitmap-only emoji face — the case the §13.2 branch exists for — rendered nothing and reported nothing, and the test passed because its fixture had outlines; layer groups rendered into a frame-sized pixmap, clipping a shadow's caster away before its own offset or blur could carry it in; `PatternKind::Dots` ignored `angle` behind a comment claiming a rotated lattice is indistinguishable; `Outliner::outline` reintroduced the bare `FontId` index layer 2's review had replaced with a named accessor
+- **Strengths**: the IR boundary held under its first second consumer — `raster/` imports `layout::ir` and nothing else, and the one legitimate violation (both layers needing the seeded PRNG) was resolved by moving the utility above both rather than by relaxing the rule
+- **Resolution**: all 15 fixed same day, suite 336 → 349 green. Correct compositing cost 3× (270 → 811 ms per frame), bought back by computing wide blurs on a power-of-two reduced copy (→ 278 ms; preview 44.4 → 18.9 ms against §3.2's 16.7 ms). A golden PNG now enforces constraint #3, sub-box sigmas convolve a real kernel so previews stop dropping small shadows, `Layer` nesting is bounded at 24, and `tiny-skia`/`png` are patch-pinned like every other output-affecting dependency
+
 ## 2026-07-31 — marquee-render application layer (Phase 1, layer 2 of 4)
 - **Scope**: 13 new files (~5,000 lines) plus 6 domain files touched; application, in-crate infrastructure, ports, domain, tests
 - **Atoms**: clean-code, architecture, domain-driven-design, secure-coding, test-quality
