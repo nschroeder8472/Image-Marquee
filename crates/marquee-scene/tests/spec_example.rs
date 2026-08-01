@@ -11,63 +11,10 @@ use marquee_scene::values::{
     Dimension, NamedRegion, Pose, PosePreset, Rgba, SchemaVersion, TokenName,
 };
 
-const SPEC_EXAMPLE: &str = r##"{
-  "version": 1,
-  "meta": { "name": "EasyTranscribe launch", "locale": "en-US" },
-
-  "output": {
-    "devices": ["iphone-6.9", "ipad-13"],
-    "format": "png",
-    "naming": "fastlane"
-  },
-
-  "theme": {
-    "palette": { "bg": "#0B1020", "accent": "#5B8CFF", "text": "#FFFFFF", "muted": "#9AA6C4" },
-    "fonts": {
-      "heading": { "family": "Inter", "weight": 700 },
-      "body":    { "family": "Inter", "weight": 500 }
-    },
-    "fallbacks": ["Noto Sans", "Noto Color Emoji"]
-  },
-
-  "sheet": {
-    "continuous": true,
-    "background": {
-      "type": "mesh",
-      "seed": 4711,
-      "base": "@bg",
-      "blobs": [
-        { "color": "@accent", "at": "10% 20%", "r": "55%" },
-        { "color": "#8B5CF6", "at": "70% 80%", "r": "60%" }
-      ],
-      "overlays": [ { "type": "noise", "opacity": 0.05 } ]
-    }
-  },
-
-  "defaults": {
-    "layout": "caption-top",
-    "caption": { "font": "@heading", "size": "auto", "maxLines": 2, "color": "@text" },
-    "device": { "pose": "flat", "scale": 0.82, "shadow": "soft" }
-  },
-
-  "frames": [
-    {
-      "caption": { "text": "Every word, captured on device" },
-      "subcaption": { "text": "Nothing leaves your iPhone", "color": "@muted" },
-      "device": { "source": "shots/en-US/01-record.png", "pose": "iso-left" }
-    },
-    {
-      "layout": "caption-bottom",
-      "caption": { "text": "Speaker labels, automatically" },
-      "device": { "source": "shots/en-US/02-diarize.png", "pose": "tilt-right" }
-    },
-    {
-      "layout": "hero-crop",
-      "caption": { "text": "Summaries you can trust" },
-      "device": { "source": "shots/en-US/03-summary.png", "scale": 1.15, "anchor": "top" }
-    }
-  ]
-}"##;
+/// Read from the file rather than inlined, because the renderer's layout test
+/// pins the same document. Two copies would drift, and the drift would show up
+/// as one crate agreeing with a spec the other had stopped matching.
+const SPEC_EXAMPLE: &str = include_str!("../../../docs/examples/spec-section-7.json");
 
 fn spec_example() -> Scene {
     serde_json::from_str(SPEC_EXAMPLE).expect("the spec's own example must parse")

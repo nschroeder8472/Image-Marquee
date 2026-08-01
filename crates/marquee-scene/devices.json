@@ -1,7 +1,7 @@
 [
   {
     "id": "iphone-6.9",
-    "label": "iPhone 6.9\" (PROVISIONAL — see docs/spec.md §13.7)",
+    "label": "iPhone 6.9\" display",
     "screen": { "w": 1320, "h": 2868 },
     "bezel": { "width": 22.0, "color": "#0A0A0Aff", "cornerRadius": 96.0 },
     "thickness": 26.0,
@@ -20,7 +20,7 @@
   },
   {
     "id": "ipad-13",
-    "label": "iPad 13\" (PROVISIONAL — see docs/spec.md §13.7)",
+    "label": "iPad 13\" display",
     "screen": { "w": 2064, "h": 2752 },
     "bezel": { "width": 40.0, "color": "#0A0A0Aff", "cornerRadius": 60.0 },
     "thickness": 22.0,

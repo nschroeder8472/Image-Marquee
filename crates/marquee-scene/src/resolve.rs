@@ -15,12 +15,13 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::background::Background;
 use crate::devices::{DeviceCatalog, DeviceSpec};
 use crate::diagnostics::{Diagnostic, DiagnosticCode, Outcome};
-use crate::scene::{FrameSpec, Scene, SheetSpec};
+use crate::scene::{FrameSpec, Layout, Scene, SheetSpec};
 use crate::values::{
-    Degrees, DeviceId, Dimension, JsonPointer, LocaleId, NamedRegion, Point, PoseAngles,
-    PosePreset, Rgba, SizePx, StringKey, TokenName,
+    Degrees, DeviceId, Dimension, JsonPointer, LocaleId, NamedRegion, Point, Pose, PoseAngles,
+    PosePreset, Position, Rgba, SizePx, StringKey, TokenName,
 };
 
 /// Localized strings for one locale, read from `strings/{locale}.json`.
@@ -139,12 +140,7 @@ impl<'a> Resolver<'a> {
             ]);
         };
 
-        let mut context = Expansion {
-            scene,
-            strings,
-            frame_size: spec.screen,
-            diagnostics: Vec::new(),
-        };
+        let mut context = Expansion { scene, strings, diagnostics: Vec::new() };
 
         // Serialized once, not once per frame — it is the same document every
         // iteration.
@@ -165,7 +161,10 @@ impl<'a> Resolver<'a> {
             .collect();
 
         let sheet = match typed::<SheetSpec>(sheet, &sheet_path) {
-            Ok(sheet) => sheet,
+            Ok(mut sheet) => {
+                concretize_sheet(&mut sheet, spec.screen);
+                sheet
+            }
             Err(diagnostic) => {
                 context.diagnostics.push(diagnostic);
                 return Outcome::failed(context.diagnostics);
@@ -175,7 +174,10 @@ impl<'a> Resolver<'a> {
         let mut frames = Vec::with_capacity(expanded_frames.len());
         for (at, value) in expanded_frames {
             match typed::<FrameSpec>(value, &at) {
-                Ok(frame) => frames.push(frame),
+                Ok(mut frame) => {
+                    concretize_frame(&mut frame, spec.screen);
+                    frames.push(frame);
+                }
                 Err(diagnostic) => {
                     context.diagnostics.push(diagnostic);
                     return Outcome::failed(context.diagnostics);
@@ -307,7 +309,6 @@ fn expand_object(value: &Value) -> ConcreteValue {
 struct Expansion<'a> {
     scene: &'a Scene,
     strings: &'a StringTable,
-    frame_size: SizePx,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -338,20 +339,19 @@ impl Expansion<'_> {
         }
     }
 
+    /// Only `@token` references are rewritten in the untyped document.
+    ///
+    /// Presets and named regions deliberately are **not**. They carry no sigil,
+    /// so an untyped walk cannot tell `"hero-crop"` the layout from
+    /// `"hero-crop"` the pose, or `"top"` the anchor from `"top"` the position —
+    /// and a caption reading "center" would be rewritten into a coordinate pair.
+    /// Those forms are expanded after typing, where the slot is known
+    /// ([`concretize_frame`]).
     fn expand_string(&mut self, raw: &str, at: &JsonPointer) -> Value {
-        if let Some(name) = raw.strip_prefix('@') {
-            return self.expand_token(name, raw, at);
+        match raw.strip_prefix('@') {
+            Some(name) => self.expand_token(name, raw, at),
+            None => Value::String(raw.to_owned()),
         }
-        if let Some(preset) = parse_enum::<PosePreset>(raw) {
-            return value_of(&pose_angles(preset));
-        }
-        if let Some(region) = parse_enum::<NamedRegion>(raw) {
-            return self.region_to_pixels(region);
-        }
-        if let Some(pair) = parse_position_pair(raw) {
-            return self.pair_to_pixels(pair);
-        }
-        Value::String(raw.to_owned())
     }
 
     /// A token resolves against whichever table defines it. `check_invariants`
@@ -378,26 +378,6 @@ impl Expansion<'_> {
             .with_hint(format!("add '{token}' to theme.palette")),
         );
         Value::String(raw.to_owned())
-    }
-
-    fn region_to_pixels(&self, region: NamedRegion) -> Value {
-        let (fx, fy) = region.unit_fractions();
-        value_of(&serde_json::json!({
-            "x": fx * self.frame_size.w as f32,
-            "y": fy * self.frame_size.h as f32,
-        }))
-    }
-
-    fn pair_to_pixels(&self, (x, y): (Dimension, Dimension)) -> Value {
-        let resolve = |dimension: Dimension, reference: u32| {
-            dimension.to_px(reference as f32).map(Value::from)
-        };
-        match (resolve(x, self.frame_size.w), resolve(y, self.frame_size.h)) {
-            (Some(x), Some(y)) => serde_json::json!({ "x": x, "y": y }),
-            // `auto` inside a position pair has no reference to resolve
-            // against; layout owns it.
-            _ => serde_json::json!({ "x": value_of(&x), "y": value_of(&y) }),
-        }
     }
 
     /// Replaces a `key` lookup with the localized string it names (§11).
@@ -444,6 +424,90 @@ impl Expansion<'_> {
     }
 }
 
+/// Expands the sigil-less semantic forms — poses, named regions, percentage
+/// pairs — now that the document is typed and each slot's meaning is known.
+///
+/// Typed rather than a walk over the JSON, because these forms are ordinary
+/// strings: `"hero-crop"` names a layout in one slot and a pose in another, and
+/// a caption may legitimately read "center". A slot that this misses stays
+/// semantic and is resolved by whoever reads it against a concrete area —
+/// which is why the guarantee is documented on [`ResolvedScene`] and asserted
+/// there, rather than assumed everywhere downstream.
+fn concretize_frame(frame: &mut FrameSpec, size: SizePx) {
+    if let Some(Layout::Custom(custom)) = frame.layout.as_mut() {
+        for position in
+            [&mut custom.caption_at, &mut custom.subcaption_at, &mut custom.device_at]
+        {
+            concretize_position(position, size);
+        }
+    }
+    if let Some(background) = frame.background.as_mut() {
+        concretize_background(background, size);
+    }
+    for text in [frame.caption.as_mut(), frame.subcaption.as_mut()].into_iter().flatten() {
+        if let Some(position) = text.position.as_mut() {
+            concretize_position(position, size);
+        }
+    }
+    if let Some(device) = frame.device.as_mut() {
+        if let Some(pose) = device.pose.as_mut() {
+            concretize_pose(pose);
+        }
+        if let Some(position) = device.position.as_mut() {
+            concretize_position(position, size);
+        }
+    }
+}
+
+fn concretize_sheet(sheet: &mut SheetSpec, size: SizePx) {
+    if let Some(background) = sheet.background.as_mut() {
+        concretize_background(background, size);
+    }
+}
+
+fn concretize_background(background: &mut Background, size: SizePx) {
+    match background {
+        Background::RadialGradient { at, .. } | Background::ConicGradient { at, .. } => {
+            concretize_position(at, size);
+        }
+        Background::Image { pan, .. } => concretize_position(pan, size),
+        Background::Mesh { blobs, .. } => {
+            for blob in blobs {
+                concretize_position(&mut blob.at, size);
+            }
+        }
+        Background::Solid { .. } | Background::LinearGradient { .. } | Background::Pattern { .. } => {}
+    }
+}
+
+fn concretize_pose(pose: &mut Pose) {
+    if let Pose::Preset(preset) = *pose {
+        *pose = Pose::Concrete(pose_angles(preset));
+    }
+}
+
+/// A position becomes `Xy` in pixels, measured against the frame.
+///
+/// `Dimension::Auto` inside a pair has no reference to resolve against and is
+/// left for layout, which is the stage that knows how big the element is.
+fn concretize_position(position: &mut Position, size: SizePx) {
+    let axes = (size.w as f32, size.h as f32);
+    let px = |dimension: Dimension, reference: f32| {
+        dimension.to_px(reference).map_or(dimension, Dimension::Px)
+    };
+
+    *position = match *position {
+        Position::Named(region) => {
+            let (fx, fy) = region.unit_fractions();
+            Position::Xy { x: Dimension::Px(fx * axes.0), y: Dimension::Px(fy * axes.1) }
+        }
+        Position::Parsed(pair) => {
+            Position::Xy { x: px(pair.x, axes.0), y: px(pair.y, axes.1) }
+        }
+        Position::Xy { x, y } => Position::Xy { x: px(x, axes.0), y: px(y, axes.1) },
+    };
+}
+
 /// Folds `defaults` into one frame. RFC 7386 semantics, reusing the merge the
 /// patch path already uses — a frame states only what differs, which is exactly
 /// a merge patch over the defaults.
@@ -482,16 +546,6 @@ fn parse_enum<T: for<'de> serde::Deserialize<'de>>(raw: &str) -> Option<T> {
     serde_json::from_value(Value::String(raw.to_owned())).ok()
 }
 
-fn parse_position_pair(raw: &str) -> Option<(Dimension, Dimension)> {
-    let (x, y) = raw.split_once(char::is_whitespace)?;
-    let parse = |part: &str| -> Option<Dimension> {
-        let part = part.trim();
-        serde_json::from_value(Value::String(part.to_owned()))
-            .ok()
-            .or_else(|| part.parse::<f32>().ok().map(Dimension::Px))
-    };
-    Some((parse(x)?, parse(y)?))
-}
 
 fn root() -> JsonPointer {
     JsonPointer::new(JsonPointer::ROOT).expect("the root pointer is always valid")
@@ -637,6 +691,92 @@ mod tests {
         let position = caption_of(&resolved, 0).position.expect("caption declares a position");
         assert_eq!(
             position,
+            crate::values::Position::Xy { x: Dimension::Px(100.0), y: Dimension::Px(400.0) }
+        );
+    }
+
+    /// Regression: expansion used to rewrite *any* string that parsed as a
+    /// preset or a region, wherever it appeared. `"hero-crop"` is both a layout
+    /// preset and a pose preset, so the spec's own §7 example stopped resolving.
+    #[test]
+    fn a_layout_preset_is_not_mistaken_for_the_pose_preset_of_the_same_name() {
+        let scene = scene_from(
+            r#"{ "version": 1, "output": { "devices": ["test-device"] },
+                 "frames": [ { "layout": "hero-crop" } ] }"#,
+        );
+
+        let resolved = resolve(&scene, &StringTable::default()).output.expect("resolves");
+
+        assert_eq!(
+            resolved.frames[0].layout,
+            Some(crate::scene::Layout::Preset(crate::scene::LayoutPreset::HeroCrop))
+        );
+    }
+
+    /// Regression: `anchor` names one of the nine regions and must *stay* a
+    /// region — it says which part of the element is pinned, not where.
+    #[test]
+    fn an_anchor_stays_a_named_region() {
+        let scene = scene_from(
+            r#"{ "version": 1, "output": { "devices": ["test-device"] },
+                 "frames": [ { "device": { "anchor": "top" } } ] }"#,
+        );
+
+        let resolved = resolve(&scene, &StringTable::default()).output.expect("resolves");
+
+        let anchor = resolved.frames[0].device.as_ref().and_then(|device| device.anchor);
+        assert_eq!(anchor, Some(NamedRegion::Top));
+    }
+
+    /// Regression: a caption may legitimately read "center", and rewriting it
+    /// into a coordinate pair both destroyed authored text and failed the
+    /// re-typing of the frame.
+    #[test]
+    fn a_caption_that_reads_like_a_region_is_left_alone() {
+        let scene = scene_from(
+            r#"{ "version": 1, "output": { "devices": ["test-device"] },
+                 "frames": [ { "caption": { "text": "center" } } ] }"#,
+        );
+
+        let resolved = resolve(&scene, &StringTable::default()).output.expect("resolves");
+
+        assert_eq!(caption_of(&resolved, 0).text.as_deref(), Some("center"));
+    }
+
+    #[test]
+    fn a_percentage_inside_the_object_position_form_is_also_resolved() {
+        let scene = scene_from(
+            r#"{ "version": 1, "output": { "devices": ["test-device"] },
+                 "frames": [ { "caption": { "position": { "x": "50%", "y": 120 } } } ] }"#,
+        );
+
+        let resolved = resolve(&scene, &StringTable::default()).output.expect("resolves");
+
+        assert_eq!(
+            caption_of(&resolved, 0).position,
+            Some(crate::values::Position::Xy {
+                x: Dimension::Px(500.0),
+                y: Dimension::Px(120.0)
+            })
+        );
+    }
+
+    #[test]
+    fn a_mesh_blob_position_is_resolved_like_any_other() {
+        let scene = scene_from(
+            r##"{ "version": 1, "output": { "devices": ["test-device"] },
+                  "sheet": { "background": { "type": "mesh", "seed": 1, "base": "#000000",
+                             "blobs": [ { "color": "#FFFFFF", "at": "10% 20%", "r": "40%" } ] } },
+                  "frames": [ {} ] }"##,
+        );
+
+        let resolved = resolve(&scene, &StringTable::default()).output.expect("resolves");
+
+        let Some(Background::Mesh { blobs, .. }) = resolved.sheet.background else {
+            panic!("expected a mesh background");
+        };
+        assert_eq!(
+            blobs[0].at,
             crate::values::Position::Xy { x: Dimension::Px(100.0), y: Dimension::Px(400.0) }
         );
     }

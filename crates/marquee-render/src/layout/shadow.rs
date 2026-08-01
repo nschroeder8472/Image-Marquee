@@ -1,0 +1,156 @@
+//! Shadow presets, and the layer stack that casts one.
+//!
+//! Preset expansion happens here rather than in the domain's resolver, and the
+//! reason is worth recording: the resolver expands *strings* found anywhere in
+//! the document, so teaching it `"soft"` would rewrite any caption that happened
+//! to read "soft" into a shadow object. Shadows are expanded from a typed slot,
+//! where no such collision exists.
+//!
+//! The numbers are tuned for store-size frames (~1300 px wide) and are tuning
+//! data, not contract — the same status as the pose table in the domain.
+
+use marquee_scene::{ColorRef, Point, Rgba, Shadow, ShadowPreset, ShadowSpec};
+
+use crate::layout::ir::{DrawOp, LayerEffect};
+
+/// Expands the semantic form. `None` means "draw no shadow", which is what
+/// `"none"` and an absent field both mean.
+pub(crate) fn concrete(shadow: Option<&Shadow>) -> Option<ShadowSpec> {
+    let spec = |offset_y: f32, blur: f32, opacity: f32, elevation: f32| ShadowSpec {
+        offset: Point { x: 0.0, y: offset_y },
+        blur,
+        spread: 0.0,
+        opacity,
+        color: ColorRef::Literal(Rgba::OPAQUE_BLACK),
+        elevation,
+    };
+
+    match shadow? {
+        Shadow::Concrete(concrete) => Some(concrete.clone()),
+        Shadow::Preset(ShadowPreset::None) => None,
+        Shadow::Preset(ShadowPreset::Soft) => Some(spec(24.0, 48.0, 0.30, 0.0)),
+        Shadow::Preset(ShadowPreset::Medium) => Some(spec(16.0, 32.0, 0.42, 0.0)),
+        Shadow::Preset(ShadowPreset::Hard) => Some(spec(8.0, 10.0, 0.55, 0.0)),
+        // The device-meets-surface shadow of §5.3: close, wide and soft, with a
+        // non-zero elevation so the §5.3 falloff has something to read.
+        Shadow::Preset(ShadowPreset::Contact) => Some(spec(12.0, 28.0, 0.45, 1.0)),
+    }
+}
+
+/// Wraps a silhouette in the offset, blur and opacity that make it a shadow.
+///
+/// The caller supplies the shape already painted in the shadow's colour —
+/// glyphs for a caption, a rounded rect for a box — because only the caller
+/// knows what the silhouette of its element is.
+pub(crate) fn cast(spec: &ShadowSpec, silhouette: Vec<DrawOp>) -> Vec<DrawOp> {
+    if silhouette.is_empty() {
+        return silhouette;
+    }
+
+    let mut ops = silhouette;
+    if spec.offset.x != 0.0 || spec.offset.y != 0.0 {
+        ops = vec![DrawOp::Layer { ops, effect: LayerEffect::Offset(spec.offset) }];
+    }
+    if spec.blur > 0.0 {
+        // The schema's `blur` is a visual radius; a Gaussian sigma of a third
+        // of it is the conventional match, and it is what keeps a "blur: 48"
+        // shadow from reaching three times further than it looks.
+        ops = vec![DrawOp::Layer { ops, effect: LayerEffect::Blur { sigma: spec.blur / 3.0 } }];
+    }
+
+    vec![DrawOp::Layer { ops, effect: LayerEffect::Opacity(spec.opacity.clamp(0.0, 1.0)) }]
+}
+
+/// The colour a shadow silhouette is painted in.
+pub(crate) fn colour(spec: &ShadowSpec) -> Rgba {
+    match &spec.color {
+        ColorRef::Literal(rgba) => *rgba,
+        ColorRef::Token(_) => Rgba::OPAQUE_BLACK,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::ir::{BlendMode, Paint, PathData};
+    use marquee_scene::Rect;
+
+    fn a_shape() -> Vec<DrawOp> {
+        vec![DrawOp::FillPath {
+            path: PathData::Rect(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            paint: Paint::Solid(Rgba::OPAQUE_BLACK),
+            blend: BlendMode::Normal,
+        }]
+    }
+
+    fn preset(json: &str) -> Shadow {
+        serde_json::from_str(json).expect("fixture should parse")
+    }
+
+    #[test]
+    fn the_none_preset_casts_no_shadow() {
+        assert_eq!(concrete(Some(&preset("\"none\""))), None);
+    }
+
+    #[test]
+    fn an_absent_shadow_casts_no_shadow() {
+        assert_eq!(concrete(None), None);
+    }
+
+    #[test]
+    fn a_preset_expands_to_a_concrete_spec() {
+        let expanded = concrete(Some(&preset("\"soft\""))).expect("soft casts a shadow");
+
+        assert!(expanded.blur > 0.0 && expanded.opacity > 0.0);
+    }
+
+    #[test]
+    fn a_concrete_shadow_is_used_as_written() {
+        let authored = preset(
+            r##"{"offset":{"x":4,"y":8},"blur":2,"opacity":0.9,"color":"#112233"}"##,
+        );
+
+        let expanded = concrete(Some(&authored)).expect("a concrete shadow casts itself");
+
+        assert_eq!(expanded.offset, Point { x: 4.0, y: 8.0 });
+        assert_eq!(colour(&expanded), Rgba { r: 0x11, g: 0x22, b: 0x33, a: 255 });
+    }
+
+    #[test]
+    fn casting_nests_offset_inside_blur_inside_opacity() {
+        let spec = concrete(Some(&preset("\"soft\""))).unwrap();
+
+        let ops = cast(&spec, a_shape());
+
+        let [DrawOp::Layer { ops: blurred, effect: LayerEffect::Opacity(_) }] = &ops[..] else {
+            panic!("the outermost layer carries opacity");
+        };
+        let [DrawOp::Layer { ops: offset, effect: LayerEffect::Blur { .. } }] = &blurred[..] else {
+            panic!("blur wraps the offset silhouette");
+        };
+        assert!(matches!(offset[..], [DrawOp::Layer { effect: LayerEffect::Offset(_), .. }]));
+    }
+
+    #[test]
+    fn a_shadow_with_no_offset_or_blur_is_only_an_opacity_layer() {
+        let spec = ShadowSpec {
+            offset: Point { x: 0.0, y: 0.0 },
+            blur: 0.0,
+            spread: 0.0,
+            opacity: 0.5,
+            color: ColorRef::Literal(Rgba::OPAQUE_BLACK),
+            elevation: 0.0,
+        };
+
+        let ops = cast(&spec, a_shape());
+
+        assert!(matches!(ops[..], [DrawOp::Layer { effect: LayerEffect::Opacity(_), .. }]));
+    }
+
+    #[test]
+    fn casting_nothing_produces_nothing() {
+        let spec = concrete(Some(&preset("\"hard\""))).unwrap();
+
+        assert!(cast(&spec, Vec::new()).is_empty(), "an empty element has no silhouette");
+    }
+}

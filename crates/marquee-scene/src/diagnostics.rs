@@ -42,6 +42,22 @@ impl<T> Outcome<T> {
         self.diagnostics.iter().any(|d| d.severity == Severity::Error)
     }
 
+    /// Fills in the document path on diagnostics that were raised without one.
+    ///
+    /// Ports see bytes, not documents: an `AssetSource` knows a file is missing
+    /// but not that it was named at `/frames/2/device/source`. The caller that
+    /// does know stamps them, so §9.2's promise that every diagnostic carries a
+    /// usable JSON Pointer survives a boundary the port cannot see across.
+    /// Diagnostics that already name a path keep it.
+    pub fn attributed_to(mut self, path: &JsonPointer) -> Self {
+        for diagnostic in &mut self.diagnostics {
+            if diagnostic.path.as_str().is_empty() {
+                diagnostic.path = path.clone();
+            }
+        }
+        self
+    }
+
     /// Collapses to a `Result` for callers that must succeed or stop — chiefly
     /// the CLI, deciding an exit code. Any error demotes the whole outcome even
     /// when an output exists, because the caller asked for all-or-nothing.
@@ -114,6 +130,11 @@ pub enum DiagnosticCode {
     /// Two fields were set that mean the same thing, and one of them wins.
     /// Named rather than silent, because the loser is authored content.
     ConflictingFields { ignored: String, in_favour_of: String },
+    /// The document asked for something this build does not draw yet — the §5.3
+    /// 3D pose, which §12 places in Phase 4. Reported rather than ignored: the
+    /// output differs from the document, and silence about that is how a
+    /// screenshot ships looking wrong.
+    UnsupportedFeature { feature: String },
     FrameCountExceeded { count: usize },
     CaptionOverflow { lines_needed: u8, max_lines: u8, min_size_px: f32 },
     PatchRejectedByLock,
@@ -165,6 +186,29 @@ mod tests {
         let result = outcome.into_result();
 
         assert!(result.is_err(), "an all-or-nothing caller must not receive degraded output");
+    }
+
+    #[test]
+    fn attribution_gives_a_pathless_diagnostic_the_callers_path() {
+        let outcome = Outcome::with(7, vec![an_error()]);
+
+        let attributed = outcome.attributed_to(&JsonPointer::new("/frames/2/device/source").unwrap());
+
+        assert_eq!(attributed.diagnostics[0].path.as_str(), "/frames/2/device/source");
+    }
+
+    #[test]
+    fn attribution_leaves_a_diagnostic_that_already_names_a_path() {
+        let precise = Diagnostic::error(
+            JsonPointer::new("/theme/palette/accent").unwrap(),
+            DiagnosticCode::UnresolvedToken,
+            "no such token",
+        );
+        let outcome = Outcome::with(7, vec![precise]);
+
+        let attributed = outcome.attributed_to(&JsonPointer::new("/frames/0").unwrap());
+
+        assert_eq!(attributed.diagnostics[0].path.as_str(), "/theme/palette/accent");
     }
 
     #[test]

@@ -106,6 +106,12 @@ string_newtype! {
     /// driver boundary, not here — the domain crate has no filesystem.
     AssetRef
 }
+string_newtype! {
+    /// Project-relative path to a scene document, e.g. `scene.json`. Same
+    /// containment rule as `AssetRef`: the driver enforces it, because only the
+    /// driver knows what the project root is.
+    ScenePath
+}
 
 /// RFC 6901 JSON Pointer. Ordered so it can key a `BTreeMap` deterministically.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
@@ -203,6 +209,70 @@ pub struct Rect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn center(self) -> Point {
+        Point { x: self.x + self.w / 2.0, y: self.y + self.h / 2.0 }
+    }
+
+    /// Half-open on the far edges, so adjacent frames of a sheet do not both
+    /// claim the pixel column between them.
+    pub fn contains(self, point: Point) -> bool {
+        point.x >= self.x && point.x < self.right() && point.y >= self.y && point.y < self.bottom()
+    }
+
+    /// Touching edges do not intersect — a background ending exactly at a frame
+    /// boundary belongs to the frame it filled, not to its neighbour.
+    pub fn intersects(self, other: Self) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+
+    pub fn translated(self, dx: f32, dy: f32) -> Self {
+        Self { x: self.x + dx, y: self.y + dy, ..self }
+    }
+
+    /// Grows on every side. Negative shrinks — used to inset a border.
+    pub fn inflated(self, by: f32) -> Self {
+        Self {
+            x: self.x - by,
+            y: self.y - by,
+            w: (self.w + by * 2.0).max(0.0),
+            h: (self.h + by * 2.0).max(0.0),
+        }
+    }
+
+    /// The smallest rect containing both.
+    pub fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self { x, y, w: self.right().max(other.right()) - x, h: self.bottom().max(other.bottom()) - y }
+    }
+
+    /// Removes an inset from each side.
+    pub fn deflated(self, by: Inset) -> Self {
+        Self {
+            x: self.x + by.left,
+            y: self.y + by.top,
+            w: (self.w - by.left - by.right).max(0.0),
+            h: (self.h - by.top - by.bottom).max(0.0),
+        }
+    }
 }
 
 /// Four-sided inset in pixels: margins, padding, source trim.
@@ -915,5 +985,53 @@ mod tests {
                 focal: 2000.0,
             })
         );
+    }
+
+    // ------------------------------------------------------------- geometry --
+
+    const FRAME: Rect = Rect { x: 0.0, y: 0.0, w: 100.0, h: 200.0 };
+
+    #[test]
+    fn adjacent_rects_that_only_touch_do_not_intersect() {
+        let neighbour = Rect::new(100.0, 0.0, 100.0, 200.0);
+
+        assert!(!FRAME.intersects(neighbour), "or both frames would claim the shared column");
+    }
+
+    #[test]
+    fn overlapping_rects_intersect() {
+        assert!(FRAME.intersects(Rect::new(99.0, 0.0, 10.0, 10.0)));
+    }
+
+    #[test]
+    fn a_point_on_the_far_edge_is_outside() {
+        assert!(FRAME.contains(Point { x: 0.0, y: 0.0 }));
+        assert!(!FRAME.contains(Point { x: 100.0, y: 0.0 }));
+    }
+
+    #[test]
+    fn a_union_covers_both_rects() {
+        let union = FRAME.union(Rect::new(150.0, -50.0, 10.0, 10.0));
+
+        assert_eq!(union, Rect::new(0.0, -50.0, 160.0, 250.0));
+    }
+
+    #[test]
+    fn inflating_grows_on_every_side() {
+        assert_eq!(FRAME.inflated(10.0), Rect::new(-10.0, -10.0, 120.0, 220.0));
+    }
+
+    #[test]
+    fn deflating_past_the_middle_collapses_rather_than_inverting() {
+        let collapsed = FRAME.inflated(-500.0);
+
+        assert_eq!((collapsed.w, collapsed.h), (0.0, 0.0), "a negative extent has no meaning");
+    }
+
+    #[test]
+    fn deflating_by_an_inset_removes_each_side_separately() {
+        let inset = Inset { top: 10.0, right: 20.0, bottom: 30.0, left: 40.0 };
+
+        assert_eq!(FRAME.deflated(inset), Rect::new(40.0, 10.0, 40.0, 160.0));
     }
 }
