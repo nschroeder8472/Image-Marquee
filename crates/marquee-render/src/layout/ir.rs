@@ -211,8 +211,9 @@ impl LayerEffect {
     ///
     /// Slicing needs this direction. Filtering a shadow's contents against the
     /// frame itself would drop the very ops whose blur or offset is what carries
-    /// them into it.
-    fn source_region(self, target: Rect) -> Rect {
+    /// them into it. `raster/` needs the same answer for the same reason, when
+    /// it decides how much of the plane a group has to be rendered over.
+    pub(crate) fn source_region(self, target: Rect) -> Rect {
         match self {
             Self::Blur { sigma } => target.inflated(sigma * BLUR_REACH),
             Self::Opacity(_) => target,

@@ -291,14 +291,7 @@ impl FontSet {
     /// — so reaching here with a foreign id is a caller defect, not a document
     /// problem, and it should say so rather than index into the wrong face.
     fn face(&self, font: FontId) -> &Face {
-        self.faces.get(font.0 as usize).unwrap_or_else(|| {
-            panic!(
-                "FontId({}) does not belong to this FontSet, which holds {} faces — \
-                 ids are not portable between sets",
-                font.0,
-                self.faces.len()
-            )
-        })
+        self.faces.get(font.0 as usize).unwrap_or_else(|| foreign_id(font, self.faces.len()))
     }
 
     pub fn metrics(&self, font: FontId, size_px: f32) -> FaceMetrics {
@@ -346,6 +339,59 @@ impl FontSet {
     pub fn shape(&self, run: &TextRun) -> ShapedRun {
         self.shaper().shape(run)
     }
+
+    /// Parses every face once, for the rasterizer's glyph outlines.
+    ///
+    /// Separate from [`FontSet::shaper`] because outlining needs none of what
+    /// shaping parses — one raster pass walks glyph ids that shaping already
+    /// produced, and re-parsing per glyph is the cost the `Shaper` exists to
+    /// avoid, restated.
+    pub fn outliner(&self) -> Outliner<'_> {
+        Outliner {
+            faces: self
+                .faces
+                .iter()
+                .map(|face| {
+                    ttf_parser::Face::parse(&face.bytes, face.index)
+                        .expect("add_face parsed these bytes, and they are immutable")
+                })
+                .collect(),
+            set: self,
+        }
+    }
+}
+
+/// Faces parsed and held for the life of a raster pass.
+pub struct Outliner<'a> {
+    set: &'a FontSet,
+    faces: Vec<ttf_parser::Face<'a>>,
+}
+
+impl Outliner<'_> {
+    /// Traces one glyph into `sink`, in font units with y growing upward.
+    ///
+    /// `false` when the face has no outline for the glyph — an empty glyph like
+    /// a space, or a colour face that stores bitmaps instead. Not an error: the
+    /// caller decides what a shape-less glyph means.
+    pub fn outline(
+        &self,
+        font: FontId,
+        glyph: GlyphId,
+        sink: &mut dyn ttf_parser::OutlineBuilder,
+    ) -> bool {
+        self.face(font).outline_glyph(ttf_parser::GlyphId(glyph.0), sink).is_some()
+    }
+
+    /// Font units per em, the divisor that turns an outline into pixels.
+    pub fn units_per_em(&self, font: FontId) -> f32 {
+        self.set.face(font).units_per_em
+    }
+
+    /// The parsed face an id names — see [`FontSet::face`] for why this is one
+    /// accessor rather than a bare index.
+    fn face(&self, font: FontId) -> &ttf_parser::Face<'_> {
+        self.faces.get(font.0 as usize).unwrap_or_else(|| foreign_id(font, self.faces.len()))
+    }
 }
 
 /// Faces parsed and held for the life of a layout pass.
@@ -365,7 +411,10 @@ impl Shaper<'_> {
     /// works in pixels throughout.
     pub fn shape(&self, run: &TextRun) -> ShapedRun {
         let face = self.set.face(run.font);
-        let shaper = &self.faces[run.font.0 as usize];
+        let shaper = self
+            .faces
+            .get(run.font.0 as usize)
+            .unwrap_or_else(|| foreign_id(run.font, self.faces.len()));
 
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(&run.text);
@@ -389,6 +438,20 @@ impl Shaper<'_> {
 
         ShapedRun { glyphs, advance: pen }
     }
+}
+
+/// The one message for an id that came from another `FontSet`.
+///
+/// A `FontId` is scoped to the set that minted it, so reaching any of the
+/// lookups with a foreign one is a caller defect rather than a document
+/// problem. Named once so every lookup says the same thing, instead of each
+/// indexing into the wrong face or panicking with no explanation.
+fn foreign_id(font: FontId, held: usize) -> ! {
+    panic!(
+        "FontId({}) does not belong to this FontSet, which holds {held} faces — \
+         ids are not portable between sets",
+        font.0
+    )
 }
 
 /// The `cmap` of one face as a bitset, so a coverage question is an array index

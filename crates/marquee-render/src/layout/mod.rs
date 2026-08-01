@@ -22,7 +22,6 @@ pub mod background;
 pub mod device;
 pub mod geometry;
 pub mod ir;
-pub mod prng;
 pub mod shadow;
 pub mod text;
 
