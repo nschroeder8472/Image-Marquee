@@ -44,6 +44,20 @@ status: approved
 | 2026-07-29 | `SceneStore` and `OutputSink` are separate ports | Loading/saving the scene document and writing export artifacts are different responsibilities with different lifetimes; the WASM driver implements the first and not the second | One `SceneStore` with `write_output` (spans two concerns, forces the wasm driver to stub a method it never uses) |
 | 2026-07-29 | L1 keeps "edit by hand" (cap. 2) and "scene as one document" (cap. 3) as separate capabilities | Different consumers: cap. 2 is the human at a slider; cap. 3 is what makes a template, a hand-written file, and an LLM first-class *without a parallel API* (§2.3). Merging would drop the constraint that drives §7 and §8.2 | Fold cap. 3 into cap. 2 as an implementation detail of editing |
 | 2026-07-29 | Design approved at Level 4. Status set to `approved` — ready for implementation. Requirement-spec drift check complete; 7 overrides written to `docs/spec.md` `## Links` | L1–L4 all persisted, every L3 flow maps to at least one contract, no contract exists without an L3 flow behind it | — |
+| 2026-07-31 | *Implementation, domain layer.* `ColorRef` and `FontRef` use hand-written `Deserialize` rather than `#[serde(untagged)]` | `theme.palette` keys are bare (`"bg"`), while references carry the sigil (`"@bg"`). Untagged would require `TokenName` to accept a leading `@`, giving the type two meanings. Discriminating on the sigil keeps one. JSON shape and Rust variants are exactly as L4 specifies | Make `TokenName` carry the `@` everywhere, so palette keys become `"@bg"` (changes the §7 document shape); untagged with a separate `PaletteKey` type (two near-identical newtypes) |
+| 2026-07-31 | *Implementation.* `SheetSpec` gains `overlays`, a sibling of `background`, and `ShadowSpec` gains a preset form (`Shadow = Preset \| Concrete`); `Anchor` is an alias of `NamedRegion` | Three things §7's own example uses that L4 could not express: a sheet-wide overlay stack, `"shadow": "soft"`, and `"anchor": "top"`. The shadow pairing applies the blueprint's own "semantic and concrete share one untagged enum" decision to a field it had missed; `Anchor` reuses the nine-region vocabulary rather than inventing a parallel one | Nest `overlays` inside each `Background` variant to match the example literally (loses the overlay stack whenever the fill type changes, and repeats the field seven times) |
+| 2026-07-31 | *Implementation.* `DiagnosticCode` gains `MalformedJson` and `InvalidValue` | The L4 code list had no way to report "these bytes are not JSON" or "this value does not fit the schema" — both are reachable on the first line of the pipeline. Kept distinct from `UnknownKey`, which degrades; these two stop the parse because there is nothing to degrade to | One combined `Malformed` code (loses the distinction between a syntax error with no path and a typed failure that has one) |
+| 2026-07-31 | *Implementation.* The unknown-key schema walker filters `oneOf`/`anyOf` branches by applicability — declared type, plus `const` discriminators — before choosing the branch that complains least | Every `Option<T>` compiles to `anyOf: [T, {"type":"null"}]`, and the null arm describes nothing, so it never complains and would win every contest. Unfiltered, the walker reported unknown keys at the document root and nowhere else. `const` matching also makes tagged-enum variant selection exact rather than a guess | Score branches without filtering (silently misses every nested unknown key — caught only because a test asserted the path); require a hand-maintained discriminator list per union (drifts from the schema) |
+| 2026-07-31 | *Implementation.* A frame-scoped merge patch is applied to the frame element, not to a null-padded array | L3 Flow E normalizes `{"frame": 2, "patch": {…}}` to `{"frames": [null, null, {…}]}`. RFC 7386 has no array-index semantics — arrays replace wholesale — so that normalization would replace a ten-frame set with a three-element array and destroy frames 0 and 1. Targeting the element is what the normalization was describing | Implement the literal normalization (destroys sibling frames); define a non-standard "null means keep" array rule (diverges from RFC 7386, which §7.1 mandates) |
+| 2026-07-31 | *Implementation.* Every `Option` field carries `skip_serializing_if = "Option::is_none"` | `None` otherwise serializes as `null`, and the cascade is a merge patch where `null` means *delete* — so a frame silently erased every default it did not restate. Also keeps saved documents to what the author actually wrote rather than ~40 nulls per frame | Filter nulls out of the serialized form before cascading (a second place to forget, and saved documents still carry the nulls) |
+| 2026-07-31 | *Implementation.* The `defaults` cascade reuses the merge-patch implementation | "A frame overrides only what differs" *is* merge-patch semantics. Sharing the function means the cascade cannot drift from the patch path, and neither can silently stop covering a field the schema gained | Hand-written field-by-field cascade per type (four types today, and every schema addition is a chance to forget one) |
+| 2026-07-31 | *Implementation.* `ResolvedScene` reuses the document's own types with a documented, tested variant guarantee, rather than a parallel set of concrete types | The schema's central decision is that a semantic form and its concrete form share one type, so expansion is a variant swap and the JSON slot never changes shape. Parallel `Resolved*` types would have meant ~15 near-duplicates and a second definition of every field to keep in sync — and §8.2's write-back wants values in the original slots anyway | A fully concrete parallel type tree (the type system would prove concreteness, at the cost of duplicating the whole schema and of a conversion layer between them) |
+| 2026-07-31 | *Implementation.* Token resolution is checked by walking the serialized document for `@`-prefixed strings, not by traversing the typed tree | A typed walk must visit each of ~30 places a `ColorRef` or `FontRef` can appear and silently stops covering the schema the first time a field is added without updating the walker. The cost — a font token used where a colour belongs passes this check — is paid at resolution, which is the stage that knows what each slot wants | Typed traversal of every colour- and font-bearing field (precise about kind, decays on every schema addition) |
+| 2026-07-31 | *Implementation.* `Provenance::Preset` holds `String`, not `&'static str` as L4 wrote | The preset name is read back out of the document at expansion time, so it cannot be `'static` without leaking or interning. No caller benefit either way | Intern preset names into a static table (a table to maintain for no gain) |
+| 2026-07-31 | *Implementation.* `devices.json` ships two provisional entries, clearly labelled, with the loader and override path complete | §13.7 is unresolved and says to confirm Apple's current rules before hardcoding; inventing store-mandated pixel dimensions is exactly the failure constraint #14 exists to prevent. Replacing the numbers is a data edit, not a code change, so components that resolve against a catalog were not blocked | Block the layer until the device rules are confirmed (stops work on eight other components for one data table) |
+| 2026-07-31 | *Review fixes.* A fully stripped patch is the **empty object**, never `Value::Null` | A lock covering the whole patch target used to strip the patch to null, which RFC 7386 reads as *delete* — so locking a frame and patching it destroyed the frame and failed the re-parse. An empty object merges as a no-op, which is what a fully locked patch means. The existing tests all locked *descendants* of the target, so the early-return branch was never exercised | Detect the fully-stripped case at the call site and skip the merge (the same rule expressed in two places, and every future caller has to remember it) |
+| 2026-07-31 | *Review fixes.* `DiagnosticCode` gains `MissingStoreSize` and `ConflictingFields { ignored, in_favour_of }`; `parse::parse_value` added | Compliance was reporting "no store size declared" as `DimensionMismatch { expected: x, got: x }`, which reads as nothing being wrong. `ConflictingFields` makes the `text`-plus-`key` case visible instead of silently discarding authored content — the doc comment already claimed it did. `parse_value` lets the patch path re-parse a merged `Value` directly rather than serializing to a string and back | Reuse existing codes for both cases (a code that does not describe what happened is worse than a new variant); drop the doc comment's claim instead of implementing it (leaves silent loss of authored text) |
+| 2026-07-31 | **Amended by the Phase 3 design** ([[inspector]]), per that doc's constraint #5. Three additive contract changes: `Meta.locks`, `Meta.origins` + `SemanticOrigin`, and `LaidOutSheet.bounds`, plus `Scene::locks()` and `Scene::prune_metadata()` | The inspector's main thread has no bitmap and no layout, so hit-testing and snapping need published bounds; §8.5 locks and §8.2 revert affordances must survive reload and sharing, so both are document state. All three are additive and defaulted — no Phase 1 signature is edited, existing scenes stay valid, existing callers still compile. §12's "schema must settle before phase 3" is about not *reshaping* it | Sidecar lock/origin files outside the schema, and a `hit_test(point)` round-trip instead of published bounds — both rejected in [[inspector]]'s Decisions Log with full reasoning |
 
 ## Design: Level 1 -- Capabilities
 
@@ -255,8 +269,24 @@ pub struct Scene {
     pub frames: Vec<FrameSpec>,
 }
 
+/// `locks` and `origins` added 2026-07-31 by the Phase 3 design ([[inspector]]).
+/// Both are additive and defaulted — every scene written before them stays valid.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Meta {
+    pub name: Option<String>,
+    pub locale: Option<LocaleId>,
+    #[serde(default)] pub locks: BTreeSet<JsonPointer>,                    // §8.5
+    #[serde(default)] pub origins: BTreeMap<JsonPointer, SemanticOrigin>,  // §8.2
+}
+
+/// What a concrete value replaced when a human first touched it. Drives §8.2's
+/// "modified dot + revert arrow" — nothing recomputes it once expansion has
+/// overwritten the semantic form, so it is recorded. Phase 3 addition.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct Meta { pub name: Option<String>, pub locale: Option<LocaleId> }
+#[serde(untagged)]
+pub enum SemanticOrigin {
+    Preset(String), Token(TokenName), Named(NamedRegion), Auto,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Output {
@@ -515,6 +545,12 @@ pub fn parse_scene(raw: &[u8]) -> Outcome<(Scene, RawScene)>;
 impl Scene {
     pub fn check_invariants(&self, catalog: &DeviceCatalog) -> Vec<Diagnostic>;
     pub fn json_schema() -> schemars::Schema;          // served at /api/schema
+
+    // Phase 3 additions ([[inspector]]). `apply_patch` keeps its `locks` parameter —
+    // the driver now derives the argument from the document instead of a side channel.
+    pub fn locks(&self) -> LockSet;
+    /// Prunes `meta.locks` / `meta.origins` entries whose path no longer resolves.
+    pub fn prune_metadata(&mut self);
 }
 
 #[derive(Clone, Debug, Default)]
@@ -647,6 +683,13 @@ pub struct LaidOutSheet {
     /// Feeds §8.2 write-back. Coverage misses travel as Diagnostics, not here —
     /// one reporting channel, not two.
     pub computed: BTreeMap<JsonPointer, ConcreteValue>,
+    /// Sheet-space bounds of every selectable element, keyed by the JSON Pointer
+    /// addressing it. Added 2026-07-31 by the Phase 3 design ([[inspector]]): the
+    /// editor's main thread has no bitmap and no layout, and computing bounds in TS
+    /// is forbidden — so hit-testing, handles and cross-frame snapping all read this.
+    /// Sheet space, not frame space, is what makes peer snapping across adjacent
+    /// frames free.
+    pub bounds: BTreeMap<JsonPointer, Rect>,
 }
 
 pub fn sheet<S: AssetSource>(
@@ -883,14 +926,31 @@ Non-negotiable. Sourced from spec §2 (Design principles) and §3 (Stack) — th
 | `docs/spec.md` | Canonical requirement doc (Engineering Spec Draft v0.2) + `## Links` design-override record |
 | `.lattice/context/image-marquee.md` | This context anchor doc |
 
-Planned by the approved design, not yet created:
+### Implemented — domain layer, 2026-07-31
+
+`cargo test -p marquee-scene`: 121 passing, 0 failing, no warnings. Dependency tree is `serde`, `serde_json`, `schemars` and nothing else — no rasterizer, no filesystem, no `HashMap`.
+
+| Path | Role | Layer |
+|---|---|---|
+| `Cargo.toml` | Workspace, edition 2024, pinned deps. `serde_json`'s `preserve_order` deliberately off — it replaces sorted `BTreeMap` ordering with insertion order and would break constraint #3 | — |
+| `crates/marquee-scene/src/values.rs` | Value objects: parse-validated newtypes, `JsonPointer` with segment-aware `covers`, `Rgba`/`Rgb`, `Dimension`, `Position`, `Pose`, `ColorRef`, `FontRef`, `Inset`, `Rect`, `SizePx` | Domain |
+| `crates/marquee-scene/src/diagnostics.rs` | `Outcome<T>`, `Diagnostic`, `Severity`, `DiagnosticCode` | Domain |
+| `crates/marquee-scene/src/scene.rs` | Document root: `Scene`, `Meta` (+`locks`/`origins`), `Output`, `Theme`, `SheetSpec`, `FrameSpec`, `Layout`, `SemanticOrigin`, `Scene::json_schema()` | Domain |
+| `crates/marquee-scene/src/background.rs` | `Background`'s seven variants, `GradientStop`, `MeshBlob`, `Overlay`, `PatternKind`, `ScrimDirection` | Domain |
+| `crates/marquee-scene/src/elements.rs` | `TextBlock`, `BoxSpec`, `TextFill`, `Stroke`, `DeviceElement`, `Glare`, `BezelImage`, `Shadow`/`ShadowPreset`/`ShadowSpec`, `Anchor` | Domain |
+| `crates/marquee-scene/src/devices.rs` | `DeviceSpec`, `Bezel`, `Cutout`, `Button`, `DeviceCatalog` (`bundled`, `with_overrides`, `get`, `ids`) | Domain |
+| `crates/marquee-scene/devices.json` | Bundled catalog. **Two provisional entries** pending §13.7 — replacing the numbers is a data edit | — |
+| `crates/marquee-scene/src/parse.rs` | `parse_scene`, `RawScene`, and the schema-walking unknown-key collector | Domain |
+| `crates/marquee-scene/src/validate.rs` | `check_invariants`, `check_compliance`, `ComplianceProfile`, `FlattenPolicy`, `BitDepth` | Domain |
+| `crates/marquee-scene/src/patch.rs` | `LockSet`, `MergePatch`, `apply_patch`, `Scene::locks()`, `prune_metadata()`, the shared RFC 7386 merge | Domain |
+| `crates/marquee-scene/src/resolve.rs` | `Resolver::{resolve, expand_at}`, `ResolvedScene`, `Provenance`, `ConcreteValue`, `StringTable`, the pose-preset table | Domain |
+| `crates/marquee-scene/tests/spec_example.rs` | §7's example document verbatim — the guard on schema-versus-spec drift | — |
+
+Not yet created:
 
 | Path | Role |
 |---|---|
-| `Cargo.toml` | Workspace root |
-| `crates/marquee-scene/` | Domain: schema, resolver, device catalog, patch, locks, compliance, diagnostics |
-| `crates/marquee-scene/devices.json` | Bundled device catalog (`include_str!`), single source of device knowledge (§13.7) |
-| `crates/marquee-render/src/layout/` | Application: `ResolvedScene` → `DrawList` |
+| `crates/marquee-render/src/layout/` | Application: `ResolvedScene` → `DrawList`, plus `computed` and `bounds` |
 | `crates/marquee-render/src/raster/` | Infrastructure: the only module touching `tiny-skia` |
 | `crates/marquee-render/src/encode.rs` | Compliant PNG encode (flatten, sRGB, 8-bit, non-interlaced) |
 | `crates/marquee-cli/` | clap driver + native port impls (`Fs*`) |

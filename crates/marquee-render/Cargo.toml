@@ -1,0 +1,10 @@
+[package]
+name = "marquee-render"
+description = "The renderer: layout produces a DrawList, raster executes it, encode writes compliant PNGs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+marquee-scene = { path = "../marquee-scene" }

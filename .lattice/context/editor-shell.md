@@ -33,6 +33,7 @@ Sibling design: [[image-marquee]] — Phase 1 (Core) plus the complete §7 schem
 | 2026-07-29 | axum server is a module in `marquee-cli` (`marquee-cli::serve`), not its own crate | One caller, one implementation, and §4.1 makes it the same binary either way — a crate boundary buys nothing yet. Extract in Phase 6 if `/mcp` and the stdio `mcp` verb genuinely need shared handlers | Separate `marquee-server` crate now (anticipates Phase 6 and keeps axum/tower/notify out of the CLI module tree, but adds a boundary with one consumer) |
 | 2026-07-29 | Phase 2 exports sequentially at 1× in a single worker; the worker pool stays in Phase 5 | Makes "a working tool" literally true — compliant PNGs without leaving the browser — while reusing `raster` + `encode` with zero pool orchestration. Phase 5 then adds parallelism to a path that already exists rather than building the path and the parallelism together | No browser export, CLI only (smallest scope, but the browser tool cannot finish the job it was opened for); full worker-pool export now (pulls Phase 5's hardest work forward, and the pool has no second consumer until localization exists) |
 | 2026-07-29 | Design approved at Level 4. Status set to `approved` — ready for implementation. Requirement-spec drift check complete; 6 overrides and 2 scope notes written to `docs/spec.md` `## Links` | L1–L4 all persisted, every L3 flow maps to at least one contract, and no Phase 1 contract needed changing to support this phase | — |
+| 2026-07-31 | **Amended by the Phase 3 design** ([[inspector]]), per that doc's constraint #5. `PreviewResponse` gains `bounds` and `computed`; `MarqueeSession` gains `expand_at` + `ExpandResponse` | The inspector hit-tests, snaps and draws handles on the main thread, which owns no bitmap and no layout — and computing any of it in TS is the parallel implementation the L2 boundary rule forbids. Riding both maps back on a response the editor already awaits costs no extra round-trip, and is what lets §8.2 expansion-on-touch start a drag without an async stall | A `hit_test(point)` round-trip per mousemove (queues behind an unpreemptable render call — the coalescing that protects 60 fps is what makes it arrive late) |
 
 ## Design: Level 1 -- Capabilities
 
@@ -286,7 +287,15 @@ impl MarqueeSession {
 
     pub fn validate(&mut self, scene_json: &str) -> ValidateResponse;
     pub fn schema(&self) -> String;      // parity with /api/schema
+
+    /// Phase 3 addition ([[inspector]]). Fallback for paths layout never computed —
+    /// the hot path reads `PreviewResponse.computed` instead.
+    pub fn expand_at(&mut self, scene_json: &str, path: &str)
+        -> Result<ExpandResponse, HostError>;
 }
+
+#[derive(Serialize)]   // Phase 3 addition
+pub struct ExpandResponse { pub value: ConcreteValue, pub provenance: Provenance }
 
 #[derive(Deserialize)] // via serde-wasm-bindgen
 pub struct PreviewRequest {
@@ -296,7 +305,14 @@ pub struct PreviewRequest {
     pub seq: u32,
 }
 #[derive(Serialize)]
-pub struct PreviewResponse { pub seq: u32, pub painted: Vec<usize>, pub diagnostics: Vec<Diagnostic> }
+pub struct PreviewResponse {
+    pub seq: u32, pub painted: Vec<usize>, pub diagnostics: Vec<Diagnostic>,
+    // Phase 3 additions ([[inspector]]): the main thread owns no bitmap and no layout,
+    // so hit-testing, snapping and §8.2 expansion-on-touch all ride back on the
+    // response the editor already awaits. `computed` costs no extra round-trip.
+    pub bounds: BTreeMap<String, Rect>,
+    pub computed: BTreeMap<String, ConcreteValue>,
+}
 
 #[derive(Deserialize)]
 pub struct ExportRequest { pub scene_json: String, pub device: DeviceId,
