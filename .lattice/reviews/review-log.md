@@ -1,5 +1,13 @@
 # Review Log
 
+## 2026-07-31 — marquee-render application layer (Phase 1, layer 2 of 4)
+- **Scope**: 13 new files (~5,000 lines) plus 6 domain files touched; application, in-crate infrastructure, ports, domain, tests
+- **Atoms**: clean-code, architecture, domain-driven-design, secure-coding, test-quality
+- **Result**: 0 critical, 5 warning, 6 suggestion
+- **Key findings**: `balance: true` costs **48.7 ms per 3-frame sheet** (measured, release) against §3.2's 16.7 ms budget — nested bisection over line breaking, with a `rustybuzz::Face` re-parse inside every `shape()`; `device.rs:89,101` percentage `bezelWidth`/`cornerRadius` resolve in slot space then get multiplied by the catalog-space fit factor, so a `"2%"` override is scaled twice; `fonts.rs:474` a face that fails to re-parse returns an empty run, so a caption vanishes with no diagnostic
+- **Strengths**: the IR's `PartialEq` paid off immediately — determinism, slicing and span behaviour are all asserted without a rasterizer, and the end-to-end test on §7's own document caught a layer-1 defect that 122 unit tests and a full review had missed
+- **Resolution**: all 5 warnings fixed same day, 3 regression tests added, suite 275 → 278 green. `FontSet::shaper()` holds parsed faces for a pass and a `Measurer` memoizes candidate widths (48.7 ms → **11.1 ms** with balance, 3.8 → 1.5 ms without); bezel and radius percentages now resolve in device space; `PositionedGlyph` moved to `fonts` so the IR is depended on rather than mutual; unshapeable faces are rejected at `add_face`, where a diagnostic channel exists; one `face()` accessor names the foreign-`FontId` case instead of five silent index panics. Suggestions carried to layer 3
+
 ## 2026-07-31 — marquee-scene domain layer (Phase 1, layer 1 of 4)
 - **Scope**: 12 files, ~2,600 lines; domain layer only (`crates/marquee-scene`), tests included
 - **Atoms**: clean-code, architecture, domain-driven-design, secure-coding, test-quality

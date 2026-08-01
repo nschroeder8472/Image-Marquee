@@ -13,6 +13,7 @@ pub mod parse;
 pub mod patch;
 pub mod resolve;
 pub mod scene;
+pub mod store;
 pub mod validate;
 pub mod values;
 
@@ -21,6 +22,7 @@ pub use devices::{Bezel, Button, Cutout, CutoutKind, DeviceCatalog, DeviceSide, 
 pub use parse::{RawScene, collect_unknown_keys, parse_scene, parse_value};
 pub use patch::{LockSet, MergePatch, PatchResult, apply_patch};
 pub use resolve::{ConcreteValue, Provenance, ResolvedScene, Resolver, StringTable};
+pub use store::SceneStore;
 pub use validate::{BitDepth, ComplianceProfile, FlattenPolicy, check_compliance};
 pub use diagnostics::{Diagnostic, DiagnosticCode, Outcome, Severity};
 pub use elements::{
@@ -34,5 +36,5 @@ pub use scene::{
 pub use values::{
     AssetRef, ColorRef, Degrees, DeviceId, Dimension, FamilyName, FontRef, FontSpec, Inset,
     JsonPointer, LocaleId, NamedRegion, ParseError, Point, Pose, PoseAngles, PosePreset, Position,
-    PositionPair, Rect, Rgba, SchemaVersion, Seed, SizePx, StringKey, TokenName,
+    PositionPair, Rect, Rgb, Rgba, SchemaVersion, ScenePath, Seed, SizePx, StringKey, TokenName,
 };
