@@ -235,3 +235,284 @@ describe('dirty tracking', () => {
     expect(seen).toHaveBeenCalledWith(expect.anything(), new Set([0, 1, 2]));
   });
 });
+
+describe('pointer-addressed edits', () => {
+  it('sets what the pointer addresses', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+
+    store.setAt('/frames/0/device/scale', 0.9);
+
+    expect(store.readAt('/frames/0/device/scale')).toBe(0.9);
+  });
+
+  it('creates an absent intermediate, so a minimal frame is still editable', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+
+    store.setAt('/frames/0/caption/color', '#FFFFFF');
+
+    expect(store.scene.frames[0]?.caption?.color).toBe('#FFFFFF');
+    expect(store.scene.frames[0]?.caption?.text).toBe('one');
+  });
+
+  it('is a new document afterwards, so a previous render can tell what moved', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+    const before = store.scene;
+
+    store.setAt('/frames/0/device/scale', 0.9);
+
+    expect(store.scene).not.toBe(before);
+    expect(before.frames[0]?.device?.scale).toBeUndefined();
+  });
+
+  it('removes what a delete addresses', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+    store.setAt('/frames/0/device/scale', 0.9);
+
+    store.deleteAt('/frames/0/device/scale');
+
+    expect(store.readAt('/frames/0/device/scale')).toBeUndefined();
+  });
+
+  /**
+   * Reverting a property nobody ever set is not an edit. Announcing anyway
+   * would dirty the document and cost a repaint for a change that did not
+   * happen.
+   */
+  it('does not announce a delete of a path the document never had', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.deleteAt('/frames/0/device/scale');
+
+    expect(seen).not.toHaveBeenCalled();
+    expect(store.dirty).toBe(false);
+  });
+
+  it('becomes dirty on a pointer-addressed set', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+
+    store.setAt('/frames/0/device/scale', 0.9);
+
+    expect(store.dirty).toBe(true);
+  });
+});
+
+describe('which frames a pointer-addressed edit repaints', () => {
+  it('repaints only the frame the pointer names', () => {
+    const store = createSceneStore(sceneOf('one', 'two', 'three'), REVISION);
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.setAt('/frames/1/device/scale', 0.9);
+
+    expect(seen).toHaveBeenCalledWith(expect.anything(), new Set([1]));
+  });
+
+  /** A palette edit changes every frame that resolves a token through it. */
+  it('repaints every frame for a path outside the frames array', () => {
+    const store = createSceneStore(sceneOf('one', 'two'), REVISION);
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.setAt('/theme/palette/accent', '#FF0000');
+
+    expect(seen).toHaveBeenCalledWith(expect.anything(), new Set([0, 1]));
+  });
+
+  /**
+   * Locks and origins are state *about* the document, not content. A lock
+   * toggle changes no pixel, and Layer 3 makes one an ordinary command — so
+   * repainting for it would cost the whole sheet on a 16.7 ms budget.
+   */
+  it('repaints nothing for an edit to the document metadata', () => {
+    const store = createSceneStore(sceneOf('one', 'two'), REVISION);
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.setAt('/meta/locks', ['/frames/0/device/scale']);
+
+    expect(seen).toHaveBeenCalledWith(expect.anything(), new Set());
+  });
+
+  it('still tells subscribers about the new document when metadata changes', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.setAt('/meta/name', 'launch set');
+
+    expect(seen).toHaveBeenCalledOnce();
+    expect(store.readAt('/meta/name')).toBe('launch set');
+  });
+
+  it('does not mistake a longer top-level key for the metadata section', () => {
+    const store = createSceneStore(sceneOf('one', 'two'), REVISION);
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.setAt('/metadata/whatever', 1);
+
+    expect(seen).toHaveBeenCalledWith(expect.anything(), new Set([0, 1]));
+  });
+
+  /** `defaults` cascades into all of them, so it reaches all of them. */
+  it('repaints every frame for an edit to the defaults', () => {
+    const store = createSceneStore(sceneOf('one', 'two'), REVISION);
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.setAt('/defaults/device/scale', 0.7);
+
+    expect(seen).toHaveBeenCalledWith(expect.anything(), new Set([0, 1]));
+  });
+});
+
+/**
+ * §8.5 requires a lock to survive a template swap; surviving a reorder is the
+ * same promise. Both maps are keyed by JSON Pointer, which is a *position* in
+ * the array these operations renumber — so left alone, an author's pin silently
+ * moves onto a property they never pinned.
+ */
+describe('metadata following the frames it points at', () => {
+  const pinned = (locks: string[], origins: Record<string, 'auto'> = {}) => {
+    const scene = sceneOf('one', 'two', 'three');
+    return createSceneStore({ ...scene, meta: { locks, origins } }, REVISION);
+  };
+
+  it('moves a lock down when a frame above it is deleted', () => {
+    const store = pinned(['/frames/2/device/scale']);
+
+    store.deleteFrame(0);
+
+    expect(store.readAt('/meta/locks')).toEqual(['/frames/1/device/scale']);
+  });
+
+  it('drops a lock on the frame that was deleted', () => {
+    const store = pinned(['/frames/1/caption/text', '/frames/2/device/scale']);
+
+    store.deleteFrame(1);
+
+    expect(store.readAt('/meta/locks')).toEqual(['/frames/1/device/scale']);
+  });
+
+  it('follows a frame that was moved later', () => {
+    const store = pinned(['/frames/0/device/scale']);
+
+    store.reorderFrames(0, 2);
+
+    expect(store.readAt('/meta/locks')).toEqual(['/frames/2/device/scale']);
+  });
+
+  it('shifts the frames a move displaced', () => {
+    const store = pinned(['/frames/2/device/scale']);
+
+    store.reorderFrames(0, 2);
+
+    expect(store.readAt('/meta/locks')).toEqual(['/frames/1/device/scale']);
+  });
+
+  it('follows a frame that was moved earlier', () => {
+    const store = pinned(['/frames/2/device/scale']);
+
+    store.reorderFrames(2, 0);
+
+    expect(store.readAt('/meta/locks')).toEqual(['/frames/0/device/scale']);
+  });
+
+  it('shifts frames after an insertion', () => {
+    const store = pinned(['/frames/1/device/scale']);
+
+    store.duplicateFrame(0);
+
+    expect(store.readAt('/meta/locks')).toEqual(['/frames/2/device/scale']);
+  });
+
+  /**
+   * A pin is the author saying "leave *this* alone". Inheriting it onto a copy
+   * they have not seen yet would quietly exempt the copy from the next
+   * apply-to-all.
+   */
+  it('does not give the copy the original frame’s pins', () => {
+    const store = pinned(['/frames/0/device/scale']);
+
+    store.duplicateFrame(0);
+
+    expect(store.readAt('/meta/locks')).toEqual(['/frames/0/device/scale']);
+  });
+
+  it('moves origins the same way, so the revert arrow stays on its own frame', () => {
+    const store = pinned([], { '/frames/2/caption/size': 'auto' });
+
+    store.deleteFrame(0);
+
+    expect(store.readAt('/meta/origins')).toEqual({ '/frames/1/caption/size': 'auto' });
+  });
+
+  it('leaves metadata that names no frame alone', () => {
+    const store = pinned(['/theme/palette/accent']);
+
+    store.deleteFrame(0);
+
+    expect(store.readAt('/meta/locks')).toEqual(['/theme/palette/accent']);
+  });
+
+  it('touches nothing on a document that pinned nothing', () => {
+    const store = createSceneStore(sceneOf('one', 'two'), REVISION);
+
+    store.deleteFrame(0);
+
+    expect(store.readAt('/meta')).toBeUndefined();
+  });
+});
+
+describe('suspending autosave for a gesture', () => {
+  it('is not suspended to begin with', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+
+    expect(store.autosaveSuspended).toBe(false);
+  });
+
+  it('reports the suspension for the life of the gesture', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+
+    store.suspendAutosave();
+
+    expect(store.autosaveSuspended).toBe(true);
+  });
+
+  /** The writes still land and still repaint — only the disk write waits. */
+  it('still announces the edits a suspended gesture makes', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+    store.suspendAutosave();
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.setAt('/frames/0/device/scale', 0.9);
+
+    expect(seen).toHaveBeenCalledWith(expect.anything(), new Set([0]));
+  });
+
+  it('announces once on resume, so the gesture as a whole becomes one write', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+    store.suspendAutosave();
+    store.setAt('/frames/0/device/scale', 0.9);
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.resumeAutosave();
+
+    expect(seen).toHaveBeenCalledOnce();
+    expect(seen).toHaveBeenCalledWith(expect.anything(), new Set());
+  });
+
+  it('does not announce a resume nothing suspended', () => {
+    const store = createSceneStore(sceneOf('one'), REVISION);
+    const seen = vi.fn();
+    store.subscribe(seen);
+
+    store.resumeAutosave();
+
+    expect(seen).not.toHaveBeenCalled();
+  });
+});

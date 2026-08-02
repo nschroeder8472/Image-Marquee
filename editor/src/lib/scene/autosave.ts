@@ -14,6 +14,14 @@
  *   race for the revision each was told to expect.
  * * **Nothing to save is not a save.** A store that is not dirty is left alone,
  *   so an external reload does not bounce straight back out as a write.
+ * * **A gesture holds it off entirely.** The debounce alone does not survive a
+ *   slow continuous drag — it never expires, so the writes land mid-gesture
+ *   anyway. The store says when it is suspended; `resumeAutosave` announces,
+ *   and the whole gesture becomes one write.
+ *
+ * `flush` is the exception, and deliberately: it means *write now*, and a tab
+ * closing during a drag should keep the value under the pointer rather than
+ * lose it to a rule about timers.
  */
 
 import type { Scene } from './generated';
@@ -94,13 +102,19 @@ export function startAutosave(
   };
 
   const unsubscribe: Unsubscribe = store.subscribe(() => {
-    if (!listening) {
+    if (!listening || store.autosaveSuspended) {
       return;
     }
     clearTimeout(timer);
     // Reported rather than dropped: nothing is awaiting this call, so an
     // uncaught rejection here is a write that silently did not happen.
     timer = setTimeout(() => {
+      // Checked again here, not only above: a timer armed by the edit just
+      // before the gesture began is still running, and it is the one write that
+      // would otherwise land in the middle of it.
+      if (store.autosaveSuspended) {
+        return;
+      }
       write().catch((error: unknown) => options.onError?.(error));
     }, quietPeriodMs);
   });

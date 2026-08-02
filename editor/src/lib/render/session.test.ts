@@ -56,6 +56,24 @@ class FakeWorker implements WorkerLike {
   paint(seq: number): void {
     this.answer({ t: 'previewPainted', seq, painted: [0], bounds: {}, computed: {} });
   }
+
+  /** Every question it has been asked — `expandAt` and `validate`. */
+  asked(): Extract<ToWorker, { t: 'expandAt' | 'validate' }>[] {
+    return this.sent.filter(
+      (message): message is Extract<ToWorker, { t: 'expandAt' | 'validate' }> =>
+        message.t === 'expandAt' || message.t === 'validate',
+    );
+  }
+
+  /** The sequence number of the question it was asked last. */
+  lastAsked(): number {
+    const asked = this.asked();
+    const last = asked[asked.length - 1];
+    if (!last) {
+      throw new Error('nothing has been asked of this worker');
+    }
+    return last.seq;
+  }
 }
 
 /**
@@ -144,9 +162,81 @@ describe('coalescing the preview loop', () => {
     render.requestPreview(preview([3]));
     worker.paint(worker.previews()[0]!.seq);
 
+    // One request went out for all three that were waiting, not three.
     expect(worker.previews()).toHaveLength(2);
-    // The three older requests were superseded, not queued.
-    expect(worker.previews()[1]?.frames).toEqual([3]);
+  });
+
+  /**
+   * "Latest wins" is about the newest *scene*, not about forgetting what still
+   * needs repainting. The caller clears its dirty set the moment it asks, so a
+   * frame dropped here is never asked for again — it simply stays blank for the
+   * rest of the session, which is what three frames booting at once produced.
+   */
+  it('carries the frames of the requests it superseded', () => {
+    const { worker, session: render } = session();
+
+    render.requestPreview(preview([0]));
+    render.requestPreview(preview([1]));
+    render.requestPreview(preview([2]));
+    render.requestPreview(preview([3]));
+    worker.paint(worker.previews()[0]!.seq);
+
+    expect(worker.previews()[1]?.frames).toEqual([1, 2, 3]);
+  });
+
+  /**
+   * The surfaces travel with the frames. Merging one without the other asks the
+   * worker to paint a frame it was given no canvas for, which fails the whole
+   * request as an `unknown-surface` host error — three frames booting at once
+   * produced exactly that.
+   */
+  it('carries the surfaces of the requests it superseded', () => {
+    const { worker, session: render } = session();
+
+    render.requestPreview(preview([0]));
+    render.requestPreview(preview([1]));
+    render.requestPreview(preview([2]));
+    worker.paint(worker.previews()[0]!.seq);
+
+    const merged = worker.previews()[1]!;
+    for (const frame of merged.frames) {
+      expect(merged.surfaces.some(([at]) => at === frame), `frame ${frame}`).toBe(true);
+    }
+  });
+
+  /** A remounted slot arrives under a new id; the older pairing is stale. */
+  it('prefers the newest surface where both requests name a frame', () => {
+    const { worker, session: render } = session();
+
+    render.requestPreview(preview([0]));
+    render.requestPreview({ ...preview([1]), surfaces: [[1, 11]] });
+    render.requestPreview({ ...preview([1]), surfaces: [[1, 99]] });
+    worker.paint(worker.previews()[0]!.seq);
+
+    expect(worker.previews()[1]?.surfaces).toEqual([[1, 99]]);
+  });
+
+  /** Numerically: frame 10 must not repaint between 1 and 2. */
+  it('orders the merged frames the way they paint', () => {
+    const { worker, session: render } = session();
+
+    render.requestPreview(preview([0]));
+    render.requestPreview(preview([10]));
+    render.requestPreview(preview([2]));
+    worker.paint(worker.previews()[0]!.seq);
+
+    expect(worker.previews()[1]?.frames).toEqual([2, 10]);
+  });
+
+  it('does not repeat a frame both requests asked for', () => {
+    const { worker, session: render } = session();
+
+    render.requestPreview(preview([0]));
+    render.requestPreview(preview([1]));
+    render.requestPreview(preview([1]));
+    worker.paint(worker.previews()[0]!.seq);
+
+    expect(worker.previews()[1]?.frames).toEqual([1]);
   });
 
   it('goes idle when nothing was waiting', () => {
@@ -463,5 +553,228 @@ describe('diagnostics and disposal', () => {
     render.dispose();
 
     expect(worker.terminated).toBe(true);
+  });
+});
+
+describe('expanding one path', () => {
+  it('asks with the document as well as the path, holding no scene of its own', () => {
+    const { worker, session: render } = session();
+
+    void render.expandAt('{"version":1}', '/frames/0/device/pose');
+
+    expect(worker.asked()[0]).toMatchObject({
+      t: 'expandAt',
+      scene_json: '{"version":1}',
+      path: '/frames/0/device/pose',
+    });
+  });
+
+  it('answers with the concrete value and what it came from', async () => {
+    const { worker, session: render } = session();
+
+    const expanding = render.expandAt('{}', '/frames/0/device/scale');
+    worker.answer({
+      t: 'expanded',
+      seq: worker.lastAsked(),
+      value: { number: 0.82 },
+      provenance: { preset: 'iso-left' },
+    });
+
+    await expect(expanding).resolves.toEqual({
+      value: { number: 0.82 },
+      provenance: { preset: 'iso-left' },
+    });
+  });
+
+  /**
+   * `expand_at` reports an unexpandable path as a host error by design. Without
+   * the rejection the caller waits forever, and the drag it was opening never
+   * starts — a stall with nothing on screen to explain it.
+   */
+  it('fails the caller when the worker reports the path cannot be expanded', async () => {
+    const { worker, session: render } = session();
+
+    const expanding = render.expandAt('{}', '/frames/0/nothing');
+    worker.answer({
+      t: 'hostError',
+      seq: worker.lastAsked(),
+      kind: 'malformed-request',
+      message: "'/frames/0/nothing' has no value that can be expanded",
+    });
+
+    await expect(expanding).rejects.toThrow('has no value that can be expanded');
+  });
+
+  it('fails the caller when the worker dies underneath the question', async () => {
+    const { worker, session: render } = session();
+
+    const expanding = render.expandAt('{}', '/frames/0/device/scale');
+    worker.die();
+
+    await expect(expanding).rejects.toThrow('the preview worker stopped');
+  });
+
+  it('fails the caller when the session is disposed with a question outstanding', async () => {
+    const { session: render } = session();
+
+    const expanding = render.expandAt('{}', '/frames/0/device/scale');
+    render.dispose();
+
+    await expect(expanding).rejects.toThrow('the preview worker stopped');
+  });
+});
+
+/**
+ * Failing what is outstanding empties the room; it does not lock the door.
+ * Everything asked *after* the worker is gone has to fail too, or it posts into
+ * nothing and waits forever.
+ */
+describe('once the worker is gone', () => {
+  it('fails a question asked after it died, rather than waiting forever', async () => {
+    const { worker, session: render } = session();
+    worker.die();
+
+    await expect(render.expandAt('{}', '/frames/0/device/scale')).rejects.toThrow(
+      'the preview worker stopped',
+    );
+  });
+
+  it('fails a validate asked after it died', async () => {
+    const { worker, session: render } = session();
+    worker.die();
+
+    await expect(render.validate('{}')).rejects.toThrow('the preview worker stopped');
+  });
+
+  it('sends it nothing, rather than posting into a worker that cannot answer', () => {
+    const { worker, session: render } = session();
+    worker.die();
+
+    void render.expandAt('{}', '/frames/0/device/scale').catch(() => {});
+
+    expect(worker.asked()).toHaveLength(0);
+  });
+
+  /**
+   * A preview claims the in-flight slot and is released by the response. With
+   * no response coming, every later request would queue as `#pending` behind a
+   * call that can never finish.
+   */
+  it('drops a preview requested after it died instead of claiming the in-flight slot', () => {
+    const { worker, session: render } = session();
+    worker.die();
+
+    render.requestPreview(preview([0]));
+
+    expect(worker.previews()).toHaveLength(0);
+  });
+
+  it('fails an export requested after it died', async () => {
+    const { worker, session: render } = session();
+    worker.die();
+
+    await expect(
+      render.exportAll({ sceneJson: '{}', locale: 'en-US', devices: ['iphone-6.9'], frameCount: 1 }),
+    ).rejects.toThrow('the preview worker stopped');
+  });
+});
+
+describe('validating a buffer that is not the document', () => {
+  it('answers the caller with what the text complained about', async () => {
+    const { worker, session: render } = session();
+    const complaint: Diagnostic = {
+      code: { code: 'malformed-json' },
+      message: 'expected `,`',
+      path: '',
+      severity: 'error',
+    };
+
+    const validating = render.validate('{ "version": 1,, }');
+    worker.answer({ t: 'validated', seq: worker.lastAsked(), diagnostics: [complaint] });
+
+    await expect(validating).resolves.toEqual([complaint]);
+  });
+
+  /**
+   * The drawer's buffer is not on the canvas. Announcing its complaints would
+   * replace the running preview's diagnostics with a half-typed paste's.
+   */
+  it('does not announce them to the listeners watching the preview', async () => {
+    const { worker, session: render } = session();
+    const seen = vi.fn();
+    render.onDiagnostics(seen);
+
+    const validating = render.validate('{}');
+    worker.answer({ t: 'validated', seq: worker.lastAsked(), diagnostics: [] });
+    await validating;
+
+    expect(seen).not.toHaveBeenCalled();
+  });
+});
+
+describe('what a finished preview knew', () => {
+  const bounds = { '/frames/0/device': { x: 10, y: 20, w: 300, h: 600 } };
+  const computed = { '/frames/0/caption/size': { number: 44 } };
+
+  it('publishes bounds and computed values to whoever is listening', () => {
+    const { worker, session: render } = session();
+    const seen = vi.fn();
+    render.onPreviewMeta(seen);
+
+    render.requestPreview(preview([0]));
+    worker.answer({
+      t: 'previewPainted',
+      seq: worker.previews()[0]!.seq,
+      painted: [0],
+      bounds,
+      computed,
+    });
+
+    expect(seen).toHaveBeenCalledWith({ bounds, computed });
+  });
+
+  it('stops publishing to a listener that unsubscribed', () => {
+    const { worker, session: render } = session();
+    const seen = vi.fn();
+    render.onPreviewMeta(seen)();
+
+    render.requestPreview(preview([0]));
+    worker.paint(worker.previews()[0]!.seq);
+
+    expect(seen).not.toHaveBeenCalled();
+  });
+
+  /**
+   * Layer 4 hit-tests against these. The worker answers in the order it was
+   * asked, so the last set to arrive is the newest — but that ordering is what
+   * makes publishing a superseded response safe, and it is worth an assertion
+   * rather than a sentence beside the code. A stale set landing last means a
+   * click resolving to the element that used to be under the pointer.
+   */
+  it('leaves the newest bounds in hand when a superseded response arrives first', () => {
+    const { worker, session: render } = session();
+    const seen = vi.fn();
+    render.onPreviewMeta(seen);
+    render.requestPreview(preview([0]));
+    render.requestPreview(preview([1]));
+
+    const [superseded] = worker.previews();
+    worker.answer({
+      t: 'previewPainted',
+      seq: superseded!.seq,
+      painted: [0],
+      bounds: { '/frames/0/device': { x: 0, y: 0, w: 1, h: 1 } },
+      computed: {},
+    });
+    worker.answer({
+      t: 'previewPainted',
+      seq: worker.previews()[1]!.seq,
+      painted: [1],
+      bounds,
+      computed,
+    });
+
+    expect(seen).toHaveBeenCalledTimes(2);
+    expect(seen).toHaveBeenLastCalledWith({ bounds, computed });
   });
 });

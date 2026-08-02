@@ -43,11 +43,16 @@ function fakeSession() {
     // empty-diagnostics signature makes `mockImplementation((request, onProgress) => …)`
     // and a `mockResolvedValue` carrying a diagnostic both unspellable.
     exportAll: vi.fn<RenderSession['exportAll']>(async () => ({ written: 0, diagnostics: [] })),
+    expandAt: vi.fn<RenderSession['expandAt']>(async () => {
+      throw new Error('expandAt is not part of this test');
+    }),
+    validate: vi.fn<RenderSession['validate']>(async () => []),
     onDiagnostics: vi.fn((listener: (items: Diagnostic[]) => void) => {
       watchers.diagnostics.push(listener);
       return () => {};
     }),
     onHostError: vi.fn(() => () => {}),
+    onPreviewMeta: vi.fn(() => () => {}),
     dispose: vi.fn(),
   } satisfies RenderSession;
 

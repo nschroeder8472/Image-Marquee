@@ -136,6 +136,12 @@ pub enum DiagnosticCode {
     /// output differs from the document, and silence about that is how a
     /// screenshot ships looking wrong.
     UnsupportedFeature { feature: String },
+    /// A number outside the range the schema declares for its slot (§8.3).
+    ///
+    /// A warning, not an error: the value still renders, and constraint #13
+    /// says a draft degrades rather than refuses. What it must not do is render
+    /// while the inspector shows a slider that could never have produced it.
+    ValueOutOfRange { min: f64, max: f64 },
     FrameCountExceeded { count: usize },
     CaptionOverflow { lines_needed: u8, max_lines: u8, min_size_px: f32 },
     PatchRejectedByLock,

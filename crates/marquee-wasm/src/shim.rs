@@ -137,8 +137,19 @@ fn reported(error: HostError) -> JsValue {
         .unwrap_or_else(|_| JsValue::from_str("the host error could not be serialized"))
 }
 
+/// Encodes a response for JavaScript, with **maps as plain objects**.
+///
+/// `serde_wasm_bindgen`'s default turns a `BTreeMap` into a JS `Map`, and every
+/// consumer on the other side — the generated TypeScript included — declares
+/// `Record<string, T>` and reaches for it with `obj[key]` and `Object.entries`.
+/// Both come back empty against a `Map`, silently: `bounds` and `computed`
+/// crossed the boundary intact and read as nothing, so hit-testing found no
+/// elements and §8.2's expansion fell through to a round trip every time.
+///
+/// The schema says these are objects. This makes the wire agree with it.
 fn encoded<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    serde_wasm_bindgen::to_value(value).map_err(|error| {
+    let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+    value.serialize(&serializer).map_err(|error| {
         reported(HostError::surface_unavailable(format!("the response would not serialize: {error}")))
     })
 }

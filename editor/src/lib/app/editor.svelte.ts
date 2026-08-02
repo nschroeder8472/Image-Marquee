@@ -11,8 +11,13 @@
  * WASM through the render session.
  */
 
+import { createCanvasInteraction } from '../canvas';
+import type { CanvasInteraction } from '../canvas';
+import { createEditModel } from '../edit';
+import type { EditModel, EditState, InvalidationReason } from '../edit';
+import { frameOf as frameOfPointer } from '../pointer';
 import type { ProjectBridge, ProjectInfo, SceneChanged } from '../bridge';
-import type { Diagnostic, DeviceSpec, Scene } from '../scene/generated';
+import type { Diagnostic, DeviceSpec, Rect, Scene } from '../scene/generated';
 import type { Autosave, SceneStore } from '../scene';
 import { startAutosave } from '../scene';
 import type { ExportProgress, ExportSummary, HostError, RenderSession } from '../render';
@@ -22,9 +27,6 @@ export const PREVIEW_SCALE = 0.25;
 
 /** What a project renders when it declares no locales. Mirrors the CLI. */
 const DEFAULT_LOCALE = 'en-US';
-
-/** Which frame a diagnostic belongs to, if it names one. */
-const FRAME_POINTER = /^\/frames\/(\d+)/;
 
 /** How many host errors are kept. See `#raise`. */
 const HOST_ERROR_LIMIT = 50;
@@ -48,6 +50,29 @@ export class Editor {
   /** Set when the document on disk and the document here have diverged. */
   conflict = $state<Conflict | undefined>(undefined);
   exporting = $state<ExportProgress | undefined>(undefined);
+  /**
+   * Announced when the undo stack was thrown away, and why. Flow Q: the
+   * document was replaced from outside it, so every inverse on it refers to a
+   * document that no longer exists.
+   *
+   * Cleared by `dismissHistoryLost`, and by the next edit — the notice is about
+   * one event, and one that stayed on screen for the rest of the session would
+   * stop being read long before it stopped being true.
+   */
+  historyLost = $state<InvalidationReason | undefined>(undefined);
+  /**
+   * The Edit Model's state, mirrored into a rune so the rail re-renders when
+   * the selection or the stack moves. The model itself is plain TypeScript —
+   * it is testable without a browser precisely because it is not reactive.
+   */
+  /** Mirrored so the overlay redraws when a preview republishes them. */
+  bounds = $state<Readonly<Record<string, Rect>>>({});
+  editState = $state<EditState>({
+    selection: new Set(),
+    canUndo: false,
+    canRedo: false,
+    dragging: null,
+  });
   /** What the last export wrote, and what it complained about while writing. */
   lastExport = $state<ExportSummary | undefined>(undefined);
   saving = $state(false);
@@ -58,6 +83,10 @@ export class Editor {
   readonly #bridge: ProjectBridge;
   readonly #session: RenderSession;
   readonly #autosave: Autosave;
+  /** The single funnel. Every mutation from every surface goes through it. */
+  readonly edit: EditModel;
+  /** Hit-testing, handles and snapping, over the bounds each preview publishes. */
+  readonly canvas: CanvasInteraction;
   readonly #unsubscribe: (() => void)[] = [];
 
   /** Surface ids handed out so far, and which frame each canvas shows. */
@@ -73,6 +102,16 @@ export class Editor {
     this.#session = parts.session;
     this.scene = parts.store.scene as Scene;
     this.device = openingDevice(this.scene, parts.project);
+
+    this.edit = createEditModel({
+      store: parts.store,
+      session: parts.session,
+      onHistoryInvalidated: (reason) => {
+        this.historyLost = reason;
+      },
+    });
+
+    this.canvas = createCanvasInteraction(this.edit);
 
     this.#autosave = startAutosave(parts.store, (scene, revision) => this.#save(scene, revision), {
       onError: (error) => this.#report(error),
@@ -90,6 +129,20 @@ export class Editor {
         this.diagnostics = items;
       }),
       parts.session.onHostError((error) => this.#raise(error)),
+      // Bounds ride back on every finished preview, so the overlay is never
+      // hit-testing against a layout older than the pixels underneath it.
+      parts.session.onPreviewMeta((meta) => {
+        this.canvas.setBounds(meta.bounds);
+        this.bounds = meta.bounds;
+      }),
+      this.edit.subscribe((state) => {
+        this.editState = state;
+        // The stack has something in it again, so the notice about losing the
+        // last one has said what it had to say.
+        if (state.canUndo) {
+          this.historyLost = undefined;
+        }
+      }),
       parts.bridge.watchScene((change) => this.#adopt(change)),
     );
   }
@@ -206,6 +259,10 @@ export class Editor {
     }
   }
 
+  dismissHistoryLost(): void {
+    this.historyLost = undefined;
+  }
+
   reorderFrames(from: number, to: number): void {
     this.#store.reorderFrames(from, to);
   }
@@ -226,6 +283,14 @@ export class Editor {
       this.#dirty.add(frame);
     }
     this.requestPreview();
+  }
+
+  /**
+   * Everything the document can be asked without pixels, for text that is not
+   * the document yet — the drawer's gutter.
+   */
+  validateText(text: string): Promise<Diagnostic[]> {
+    return this.#session.validate(text);
   }
 
   /** Capability 5: compliant PNGs, from the browser, for every device. */
@@ -265,6 +330,7 @@ export class Editor {
       return;
     }
     this.#store.adopt(conflict.theirs, conflict.revision);
+    this.edit.invalidateHistory('conflict-resolved');
     this.conflict = undefined;
   }
 
@@ -280,6 +346,7 @@ export class Editor {
   }
 
   dispose(): void {
+    this.edit.dispose();
     this.#autosave.stop();
     for (const stop of this.#unsubscribe) {
       stop();
@@ -318,6 +385,7 @@ export class Editor {
     }
 
     this.#store.adopt(theirs, change.revision);
+    this.edit.invalidateHistory('external-adopt');
   }
 
   #report(error: unknown): void {
@@ -354,11 +422,12 @@ function openingDevice(scene: Scene, project: ProjectInfo): string {
  *
  * Reading an index out of a pointer is navigation, not derivation — it says
  * nothing about what the document means, only about where in it the renderer
- * was looking.
+ * was looking. The reading itself belongs to `pointer.ts`, which the store
+ * writes through: two regexes for one question drift, and the one that is
+ * wrong is whichever nobody is looking at.
  */
 export function frameOf(diagnostic: Diagnostic): number | undefined {
-  const match = FRAME_POINTER.exec(diagnostic.path);
-  return match ? Number(match[1]) : undefined;
+  return frameOfPointer(diagnostic.path);
 }
 
 /**

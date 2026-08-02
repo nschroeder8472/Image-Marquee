@@ -9,6 +9,7 @@
   import { untrack } from 'svelte';
 
   import type { Editor } from '../app/editor.svelte';
+  import Overlay from '../canvas/Overlay.svelte';
 
   interface Props {
     editor: Editor;
@@ -69,7 +70,15 @@
     canvas, and after `attach` that is the worker — a device change arrives as
     `resizeSurface`, not as an attribute this template rewrites underneath it.
   -->
-  <canvas bind:this={canvas}></canvas>
+  <!--
+    The overlay is a sibling of the canvas inside a positioned wrapper, never a
+    child of it: a `<canvas>` has no layout children, and the surface belongs to
+    the worker in any case.
+  -->
+  <div class="surface">
+    <canvas bind:this={canvas}></canvas>
+    <Overlay {editor} {frame} />
+  </div>
 
   <figcaption>
     <span class="index">{frame + 1}</span>
@@ -97,6 +106,10 @@
   .slot.over {
     border-color: #5b8cff;
     background: #5b8cff18;
+  }
+  .surface {
+    position: relative;
+    display: flex;
   }
   canvas {
     display: block;
