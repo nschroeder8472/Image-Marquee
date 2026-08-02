@@ -13,6 +13,8 @@
 
 use std::collections::BTreeMap;
 
+use schemars::JsonSchema;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::background::Background;
@@ -67,7 +69,12 @@ pub struct ResolvedScene {
 
 /// Where a concrete value came from. Drives the inspector's modified dot and
 /// revert arrow (§8.2).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Externally tagged, matching [`crate::SemanticOrigin`]: several variants are
+/// bare strings, so an untagged enum would resolve every one of them to the
+/// first variant.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub enum Provenance {
     Literal,
     /// Named preset — a pose, a layout, or one of the nine regions. Owned
@@ -78,7 +85,10 @@ pub enum Provenance {
     Cascaded,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Serialized because §8.2's write-back and the inspector's expansion-on-touch
+/// both read these across the WASM boundary.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub enum ConcreteValue {
     Number(f64),
     Color(Rgba),

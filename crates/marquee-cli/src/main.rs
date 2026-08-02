@@ -13,6 +13,7 @@ mod fs;
 mod paths;
 mod pipeline;
 mod report;
+mod serve;
 mod verbs;
 
 use std::process::ExitCode;
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
     let exit = match &cli.command {
         Command::Render(args) => verbs::render::run(&session, args),
         Command::Validate(args) => verbs::validate::run(&session, args),
+        Command::Serve(args) => verbs::host::run(&root, args),
         Command::Init(args) => verbs::scaffold::init(&session, args.directory.as_deref()),
         Command::Devices => verbs::scaffold::devices(&session.catalog),
         Command::Fonts { command } => verbs::scaffold::fonts(&session, command),

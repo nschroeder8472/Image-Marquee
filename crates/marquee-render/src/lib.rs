@@ -29,5 +29,7 @@ pub use layout::ir::{
     Affine, BlendMode, ColorStop, DrawList, DrawOp, FrameDrawList, GlyphColor, GlyphRun,
     GlyphStroke, ImageAdjust, LayerEffect, MeshCell, Paint, PathData, Quad, SheetGeometry,
 };
-pub use ports::{AssetSource, FontProvider, FontRequest, OutputSink, OutputTarget};
+pub use ports::{
+    AssetSource, FontProvider, FontRequest, OutputSink, OutputTarget, font_request, provision,
+};
 pub use raster::render;

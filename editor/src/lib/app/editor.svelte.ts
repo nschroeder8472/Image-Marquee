@@ -1,0 +1,391 @@
+/**
+ * What the shell is looking at, and every mutation that changes it.
+ *
+ * The Svelte components below this are presentation: they read these fields and
+ * call these methods. Keeping the wiring here rather than in markup is what
+ * lets the interesting parts — the boot order, the dirty-frame accumulation,
+ * the conflict rules — be tested without a browser.
+ *
+ * It derives nothing about the document. Frame indices, dirty sets and surface
+ * ids are its own bookkeeping; anything about what a scene *means* crosses into
+ * WASM through the render session.
+ */
+
+import type { ProjectBridge, ProjectInfo, SceneChanged } from '../bridge';
+import type { Diagnostic, DeviceSpec, Scene } from '../scene/generated';
+import type { Autosave, SceneStore } from '../scene';
+import { startAutosave } from '../scene';
+import type { ExportProgress, ExportSummary, HostError, RenderSession } from '../render';
+
+/** §3.2's preview scale. An export is 1× and goes through `exportAll`. */
+export const PREVIEW_SCALE = 0.25;
+
+/** What a project renders when it declares no locales. Mirrors the CLI. */
+const DEFAULT_LOCALE = 'en-US';
+
+/** Which frame a diagnostic belongs to, if it names one. */
+const FRAME_POINTER = /^\/frames\/(\d+)/;
+
+/** How many host errors are kept. See `#raise`. */
+const HOST_ERROR_LIMIT = 50;
+
+export interface Conflict {
+  theirs: Scene;
+  revision: string;
+}
+
+export interface EditorParts {
+  project: ProjectInfo;
+  store: SceneStore;
+  bridge: ProjectBridge;
+  session: RenderSession;
+}
+
+export class Editor {
+  scene = $state<Scene>({ version: 1, frames: [] });
+  diagnostics = $state<Diagnostic[]>([]);
+  hostErrors = $state<HostError[]>([]);
+  /** Set when the document on disk and the document here have diverged. */
+  conflict = $state<Conflict | undefined>(undefined);
+  exporting = $state<ExportProgress | undefined>(undefined);
+  /** What the last export wrote, and what it complained about while writing. */
+  lastExport = $state<ExportSummary | undefined>(undefined);
+  saving = $state(false);
+  device = $state<string>('');
+
+  readonly project: ProjectInfo;
+  readonly #store: SceneStore;
+  readonly #bridge: ProjectBridge;
+  readonly #session: RenderSession;
+  readonly #autosave: Autosave;
+  readonly #unsubscribe: (() => void)[] = [];
+
+  /** Surface ids handed out so far, and which frame each canvas shows. */
+  #nextSurface = 0;
+  readonly #surfaces = new Map<number, number>();
+  /** Frames changed since the last preview request. */
+  #dirty = new Set<number>();
+
+  constructor(parts: EditorParts) {
+    this.project = parts.project;
+    this.#store = parts.store;
+    this.#bridge = parts.bridge;
+    this.#session = parts.session;
+    this.scene = parts.store.scene as Scene;
+    this.device = openingDevice(this.scene, parts.project);
+
+    this.#autosave = startAutosave(parts.store, (scene, revision) => this.#save(scene, revision), {
+      onError: (error) => this.#report(error),
+    });
+
+    this.#unsubscribe.push(
+      parts.store.subscribe((scene, dirtyFrames) => {
+        this.scene = scene as Scene;
+        for (const frame of dirtyFrames) {
+          this.#dirty.add(frame);
+        }
+        this.requestPreview();
+      }),
+      parts.session.onDiagnostics((items) => {
+        this.diagnostics = items;
+      }),
+      parts.session.onHostError((error) => this.#raise(error)),
+      parts.bridge.watchScene((change) => this.#adopt(change)),
+    );
+  }
+
+  get frameCount(): number {
+    return this.scene.frames.length;
+  }
+
+  get locale(): string {
+    return this.scene.output?.locales?.[0] ?? DEFAULT_LOCALE;
+  }
+
+  get deviceSpec(): DeviceSpec | undefined {
+    return this.project.devices.find((spec) => spec.id === this.device);
+  }
+
+  /** Diagnostics that name a frame, grouped for the filmstrip's badges. */
+  complaintsFor(frame: number): Diagnostic[] {
+    return this.diagnostics.filter((item) => frameOf(item) === frame);
+  }
+
+  /**
+   * A frame's canvas has appeared. Gives it a surface and paints it.
+   *
+   * Called per slot rather than once for all of them because frames are added
+   * and removed while the editor runs, and `transferControlToOffscreen` works
+   * once per element — a slot that appears later cannot borrow an older
+   * surface.
+   *
+   * **Idempotent, and it has to be.** Its caller is a component effect, and an
+   * effect re-runs for reasons its author did not enumerate. Handing the same
+   * canvas over twice is not a wasted repeat: the second `width` write and the
+   * second transfer both throw `InvalidStateError`, and the frame stops
+   * painting for the rest of the session.
+   */
+  attach(frame: number, canvas: HTMLCanvasElement): void {
+    if (this.#surfaces.has(frame)) {
+      return;
+    }
+
+    const surfaceId = this.#nextSurface++;
+    this.#surfaces.set(frame, surfaceId);
+
+    const size = this.previewSize();
+    canvas.width = size.w;
+    canvas.height = size.h;
+
+    this.#session.registerSurfaces([{ surfaceId, frame, canvas }]);
+    this.#dirty.add(frame);
+    this.requestPreview();
+  }
+
+  /**
+   * The slot is gone. The worker is told, because nothing else would ever free
+   * the canvas it was given — every remount arrives as a new element under a
+   * new id, so forgetting locally would leave the old one held for the life of
+   * the worker.
+   */
+  detach(frame: number): void {
+    const surfaceId = this.#surfaces.get(frame);
+    if (surfaceId === undefined) {
+      return;
+    }
+
+    this.#surfaces.delete(frame);
+    this.#session.releaseSurface(surfaceId);
+  }
+
+  /** The pixel size of one preview surface, for the current device class. */
+  previewSize(): { w: number; h: number } {
+    const screen = this.deviceSpec?.screen;
+    return screen
+      ? { w: Math.round(screen.w * PREVIEW_SCALE), h: Math.round(screen.h * PREVIEW_SCALE) }
+      : { w: 0, h: 0 };
+  }
+
+  /** Repaints whatever has changed. Coalescing is the session's job. */
+  requestPreview(): void {
+    // Numerically: the default comparator is lexicographic, and frame 10 would
+    // repaint between 1 and 2.
+    const frames = [...this.#dirty]
+      .filter((frame) => this.#surfaces.has(frame))
+      .sort((a, b) => a - b);
+    if (frames.length === 0 || !this.device) {
+      return;
+    }
+    this.#dirty = new Set();
+
+    this.#session.requestPreview({
+      scene_json: JSON.stringify(this.scene),
+      scale: PREVIEW_SCALE,
+      frames,
+      device: this.device,
+      locale: this.locale,
+      surfaces: frames.map((frame) => [frame, this.#surfaces.get(frame)!] as [number, number]),
+    });
+  }
+
+  /**
+   * Flow J. The file lands on the server *before* the document mentions it, so
+   * `scene.json` on disk never points at something absent — autosave can fire
+   * at any moment after the reference is set.
+   */
+  async dropOnFrame(frame: number, file: File): Promise<void> {
+    const bytes = await file.arrayBuffer();
+    const path = `shots/${this.locale}/${file.name}`;
+
+    try {
+      const entry = await this.#bridge.postAsset(path, bytes.slice(0));
+      this.#session.putAsset(entry, bytes);
+      this.#store.setFrameSource(frame, entry.path);
+    } catch (error) {
+      this.#report(error);
+    }
+  }
+
+  reorderFrames(from: number, to: number): void {
+    this.#store.reorderFrames(from, to);
+  }
+
+  duplicateFrame(frame: number): void {
+    this.#store.duplicateFrame(frame);
+  }
+
+  deleteFrame(frame: number): void {
+    this.#store.deleteFrame(frame);
+  }
+
+  changeDevice(device: string): void {
+    this.device = device;
+    const size = this.previewSize();
+    for (const [frame, surfaceId] of this.#surfaces) {
+      this.#session.resizeSurface(surfaceId, size.w, size.h);
+      this.#dirty.add(frame);
+    }
+    this.requestPreview();
+  }
+
+  /** Capability 5: compliant PNGs, from the browser, for every device. */
+  async exportAll(): Promise<void> {
+    const devices = this.scene.output?.devices ?? [this.device];
+    this.exporting = { device: devices[0] ?? '', frame: 0, total: this.frameCount };
+    this.lastExport = undefined;
+
+    try {
+      const summary = await this.#session.exportAll(
+        {
+          sceneJson: JSON.stringify(this.scene),
+          locale: this.locale,
+          devices,
+          frameCount: this.frameCount,
+        },
+        (progress) => {
+          this.exporting = progress;
+        },
+      );
+      // Kept apart from `diagnostics` rather than assigned over it: that field
+      // is the running preview's, and the next repaint — one caption edit away
+      // — would replace the report on the set that was just written.
+      this.lastExport = summary;
+    } catch (error) {
+      this.#report(error);
+    } finally {
+      this.exporting = undefined;
+    }
+  }
+
+  /** The conflict prompt's two answers. Phase 2 has no undo, so both are
+   * explicit rather than one of them happening quietly. */
+  keepTheirs(): void {
+    const conflict = this.conflict;
+    if (!conflict) {
+      return;
+    }
+    this.#store.adopt(conflict.theirs, conflict.revision);
+    this.conflict = undefined;
+  }
+
+  async keepMine(): Promise<void> {
+    const conflict = this.conflict;
+    if (!conflict) {
+      return;
+    }
+    this.conflict = undefined;
+    // Saved against *their* revision: this is a deliberate overwrite, and the
+    // server would refuse anything else.
+    await this.#save(this.scene, conflict.revision);
+  }
+
+  dispose(): void {
+    this.#autosave.stop();
+    for (const stop of this.#unsubscribe) {
+      stop();
+    }
+    this.#session.dispose();
+  }
+
+  async #save(scene: Readonly<Scene>, revision: string): Promise<void> {
+    this.saving = true;
+    try {
+      const result = await this.#bridge.putScene(scene as Scene, revision);
+      if (result.kind === 'conflict') {
+        this.conflict = { theirs: result.theirs, revision: result.revision };
+        return;
+      }
+      this.#store.markSaved(result.revision);
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  /**
+   * Flow K's other half. A document changed underneath an editor with no
+   * unsaved work is adopted silently; one with unsaved work is a conflict,
+   * because Phase 2 has no undo and discarding either side is unrecoverable.
+   */
+  #adopt(change: SceneChanged): void {
+    const theirs = parseScene(change.body);
+    if (!theirs) {
+      return;
+    }
+
+    if (this.#store.dirty) {
+      this.conflict = { theirs, revision: change.revision };
+      return;
+    }
+
+    this.#store.adopt(theirs, change.revision);
+  }
+
+  #report(error: unknown): void {
+    this.#raise({ kind: 'editor', message: error instanceof Error ? error.message : String(error) });
+  }
+
+  /**
+   * Newest last, oldest dropped. A worker that fails on every repaint would
+   * otherwise grow this list for as long as the session lives, and the panel
+   * only ever shows the end of it.
+   */
+  #raise(error: HostError): void {
+    this.hostErrors = [...this.hostErrors, error].slice(-HOST_ERROR_LIMIT);
+  }
+}
+
+/**
+ * The device class to open on.
+ *
+ * The document's first, not the catalog's: a project targeting `iphone-6.9`
+ * that opens showing an iPad is previewing a device it does not export, and the
+ * frames are the wrong shape from the first paint. The catalog's first is the
+ * fallback for a document that names a device this build does not know.
+ */
+function openingDevice(scene: Scene, project: ProjectInfo): string {
+  const wanted = scene.output?.devices?.[0];
+  const known = (id: string | undefined) => project.devices.some((spec) => spec.id === id);
+
+  return (known(wanted) ? wanted : project.devices[0]?.id) ?? '';
+}
+
+/**
+ * The frame a diagnostic names, from its JSON Pointer.
+ *
+ * Reading an index out of a pointer is navigation, not derivation — it says
+ * nothing about what the document means, only about where in it the renderer
+ * was looking.
+ */
+export function frameOf(diagnostic: Diagnostic): number | undefined {
+  const match = FRAME_POINTER.exec(diagnostic.path);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * A watched file is briefly invalid while an editor writes it. The server
+ * already retries a failed parse before broadcasting, so this is the second
+ * guard rather than the first — and dropping an unreadable frame is better
+ * than replacing a good document with nothing.
+ *
+ * The shape check is not belt-and-braces. The watcher validates the bytes as
+ * `serde_json::Value` — *any* well-formed JSON — because a file bridge must
+ * round-trip documents it does not understand. So `{}` from a half-finished
+ * hand edit is broadcast, and without this it would be adopted as a scene with
+ * no `frames`, which is a `TypeError` in every view that iterates them.
+ *
+ * Deliberately shallow: what a scene *means* is the renderer's to say, and it
+ * says so as diagnostics. This only asks whether the views below can read it.
+ */
+function parseScene(body: string): Scene | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+
+  const scene = parsed as Partial<Scene> | null;
+  return typeof scene === 'object' && scene !== null && Array.isArray(scene.frames)
+    ? (scene as Scene)
+    : undefined;
+}

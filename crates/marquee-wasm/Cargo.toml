@@ -1,0 +1,41 @@
+[package]
+name = "marquee-wasm"
+description = "The wasm-bindgen driver: one MarqueeSession per preview worker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# `rlib` alongside `cdylib` so the core is testable with `cargo test` on the
+# host. Everything except surface painting is plain Rust; a driver whose only
+# test path is a headless browser is a driver nobody tests.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+marquee-render = { path = "../marquee-render" }
+marquee-scene = { path = "../marquee-scene" }
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+
+# The bindgen surface only exists on the target that has a browser under it.
+# Keeping it off the host build is what keeps `cargo test` fast and honest.
+#
+# `wasm-bindgen` is pinned exactly: the CLI that post-processes the module has
+# to be the same version as the crate that generated it, and a caret range
+# would let `cargo update` walk past whatever is installed.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1.7"
+serde-wasm-bindgen = "0.6.5"
+wasm-bindgen = "=0.2.126"
+web-sys = { version = "0.3.103", features = [
+    "ImageData",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
+] }
+
+[dev-dependencies]
+# PNG fixtures for the asset registry: a real encoded file, so the decode path
+# under test is the one that runs in the browser.
+image = { version = "0.25.9", default-features = false, features = ["png"] }

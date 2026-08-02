@@ -5,10 +5,10 @@
 //! set-caption --frame 2` is the beginning of a second, worse editor, and the
 //! JSON is already the API.
 //!
-//! `serve` and `mcp` belong to Phases 2 and 6 and are absent rather than
-//! stubbed — a verb that parses and then apologizes is worse than one that does
-//! not exist.
+//! `mcp` belongs to Phase 6 and is absent rather than stubbed — a verb that
+//! parses and then apologizes is worse than one that does not exist.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -34,6 +34,8 @@ pub enum Command {
     Render(RenderArgs),
     /// Check a scene without rendering it. Exits non-zero on any error (§5.5).
     Validate(ValidateArgs),
+    /// Serve the project to the editor in a browser (§4.2).
+    Serve(ServeArgs),
     /// Scaffold a project directory (§10).
     Init(InitArgs),
     /// List the device classes this build knows.
@@ -72,6 +74,25 @@ pub struct RenderArgs {
 pub struct ValidateArgs {
     #[arg(default_value = "scene.json")]
     pub scene: String,
+}
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    /// The scene document, relative to the project directory.
+    #[arg(default_value = "scene.json")]
+    pub scene: String,
+
+    /// Port to listen on.
+    #[arg(long, default_value_t = 8787)]
+    pub port: u16,
+
+    /// Address to bind. Defaults to loopback.
+    ///
+    /// `/api/*` is an unauthenticated read *and write* filesystem API over the
+    /// project directory, so exposing it to a network is a deliberate act with
+    /// a printed warning — never a default.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: IpAddr,
 }
 
 #[derive(Args, Debug)]
@@ -229,8 +250,22 @@ mod tests {
     }
 
     #[test]
-    fn the_phase_two_verbs_are_absent_rather_than_stubbed() {
-        assert!(Cli::try_parse_from(["marquee", "serve"]).is_err());
+    fn the_phase_six_verbs_are_absent_rather_than_stubbed() {
         assert!(Cli::try_parse_from(["marquee", "mcp"]).is_err());
+    }
+
+    /// `/api/*` is an unauthenticated read *and* write API over the project
+    /// directory, so reaching the network has to be something the operator
+    /// typed.
+    #[test]
+    fn serve_binds_loopback_unless_a_host_is_named() {
+        let cli = Cli::try_parse_from(["marquee", "serve"]).expect("parses");
+
+        let Command::Serve(args) = cli.command else {
+            panic!("expected the serve verb");
+        };
+        assert!(args.host.is_loopback());
+        assert_eq!(args.port, 8787);
+        assert_eq!(args.scene, "scene.json");
     }
 }

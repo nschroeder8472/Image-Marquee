@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use marquee_render::bundled;
 use marquee_render::fonts::{FontFaceInfo, FontSet};
-use marquee_render::ports::{FontProvider, FontRequest};
+use marquee_render::ports::{FontProvider, FontRequest, provision};
 use marquee_scene::{Diagnostic, DiagnosticCode, Outcome};
 
 use crate::fs::rootless;
@@ -32,6 +32,20 @@ pub const FONTS_DIR: &str = "fonts";
 /// question, not a rendering one, and nothing in §6.3 asks for it yet.
 const FACE_EXTENSIONS: [&str; 4] = ["ttf", "otf", "ttc", "otc"];
 
+/// How the bundled face is named where a face needs a name.
+///
+/// `serve` hands this to the browser as a face id and reads it back on
+/// `GET /api/fonts/{face_id}`; every other id is a file name in `fonts/`. The
+/// colon is what keeps the two vocabularies apart — no file in `fonts/` can
+/// carry one on Windows, and nothing else in the product produces an id.
+pub const BUNDLED_FACE_ID: &str = "bundled:noto-sans-regular";
+
+/// One face this host can supply, with the name it answers to.
+pub struct FaceSource {
+    pub id: String,
+    pub bytes: Arc<[u8]>,
+}
+
 pub struct FsFontProvider {
     root: PathBuf,
 }
@@ -41,13 +55,14 @@ impl FsFontProvider {
         Self { root: root.into() }
     }
 
-    /// Every face this host can supply, in load order.
+    /// Every face this host can supply, in load order, each with its id.
     ///
     /// Reads the files rather than remembering them: `marquee fonts list` runs
     /// once per invocation, and a cache would be one more thing that can be
     /// stale when someone drops a file into `fonts/`.
-    fn faces(&self) -> (Vec<Arc<[u8]>>, Vec<Diagnostic>) {
-        let mut faces: Vec<Arc<[u8]>> = vec![Arc::from(bundled::NOTO_SANS)];
+    pub fn sources(&self) -> (Vec<FaceSource>, Vec<Diagnostic>) {
+        let mut faces =
+            vec![FaceSource { id: BUNDLED_FACE_ID.to_owned(), bytes: Arc::from(bundled::NOTO_SANS) }];
         let mut diagnostics = Vec::new();
 
         // Through the choke point even though the name is a constant: a
@@ -76,8 +91,9 @@ impl FsFontProvider {
         paths.sort();
 
         for path in paths {
+            let id = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             match fs::read(&path) {
-                Ok(bytes) => faces.push(Arc::from(bytes)),
+                Ok(bytes) => faces.push(FaceSource { id, bytes: Arc::from(bytes) }),
                 Err(error) => diagnostics.push(
                     Diagnostic::warning(
                         rootless(),
@@ -101,39 +117,9 @@ impl FontProvider for FsFontProvider {
     /// caption that reaches a fallback for one character needs that face
     /// present, and the document never names it.
     fn load(&self, request: &FontRequest) -> Outcome<FontSet> {
-        let (fonts, mut diagnostics) = self.loaded();
-        let mut fonts = fonts;
+        let (mut fonts, mut diagnostics) = self.loaded();
 
-        fonts.set_fallbacks(request.fallbacks.clone());
-        if let Some(emoji) = &request.emoji
-            && !fonts.set_emoji(emoji)
-        {
-            diagnostics.push(
-                Diagnostic::warning(
-                    rootless(),
-                    DiagnosticCode::GlyphCoverage { codepoints: Vec::new() },
-                    format!("'{emoji}' is named as the emoji face but is not installed"),
-                )
-                .with_hint(format!("put the file in {FONTS_DIR}/ — see `marquee fonts add`")),
-            );
-        }
-
-        // Hoisted: `available()` clones every face's info, and asking it once
-        // per requested family made that quadratic for no reason.
-        let installed = fonts.available();
-        for family in &request.families {
-            if installed.iter().all(|face| !face.family.as_str().eq_ignore_ascii_case(family.as_str()))
-            {
-                diagnostics.push(
-                    Diagnostic::warning(
-                        rootless(),
-                        DiagnosticCode::GlyphCoverage { codepoints: Vec::new() },
-                        format!("the document asks for '{family}', which is not installed"),
-                    )
-                    .with_hint(format!("put the file in {FONTS_DIR}/, or change the family")),
-                );
-            }
-        }
+        diagnostics.extend(provision(&mut fonts, request));
 
         Outcome::with(fonts, diagnostics)
     }
@@ -152,11 +138,11 @@ impl FsFontProvider {
     /// reach the person asking what fonts they have, which is exactly who
     /// should hear that one of them will not parse.
     fn loaded(&self) -> (FontSet, Vec<Diagnostic>) {
-        let (faces, mut diagnostics) = self.faces();
+        let (faces, mut diagnostics) = self.sources();
         let mut fonts = FontSet::default();
 
-        for bytes in faces {
-            let outcome = fonts.add_face(bytes, 0);
+        for face in faces {
+            let outcome = fonts.add_face(face.bytes, 0);
             diagnostics.extend(outcome.diagnostics.into_iter().map(demote));
         }
 

@@ -16,6 +16,19 @@ target
 # Contains mutation testing data
 **/mutants.out*/
 
+# The editor's dependencies. `package-lock.json` is committed: the generated
+# TypeScript must regenerate byte-identically (constraint #14), and a floating
+# generator version would read as a source change.
+node_modules
+
+# `npm run build:wasm` output — a compiled artifact, rebuilt from the crate.
+# Unlike `generated.ts`, nothing hand-written ever needs to diff against it.
+editor/src/lib/wasm/
+editor/src/lib/wasm-node/
+
+# `npm run build` output — what `marquee serve` hosts, rebuilt from source.
+editor/dist/
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

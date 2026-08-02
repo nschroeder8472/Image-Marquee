@@ -9,11 +9,11 @@
 use std::path::{Path, PathBuf};
 
 use marquee_render::layout::{self, LaidOutSheet};
-use marquee_render::ports::{FontProvider, FontRequest};
+use marquee_render::ports::{FontProvider, font_request};
 use marquee_render::{AssetCache, FontSet};
 use marquee_scene::{
-    DeviceCatalog, DeviceId, Diagnostic, DiagnosticCode, FamilyName, JsonPointer, LocaleId, Outcome,
-    Resolver, Scene, SceneStore, ScenePath, check_compliance, parse_scene,
+    DeviceCatalog, DeviceId, Diagnostic, DiagnosticCode, JsonPointer, LocaleId, Outcome, Resolver,
+    Scene, SceneStore, ScenePath, check_compliance, parse_scene,
 };
 
 use crate::cli::ALL_DEVICES;
@@ -26,13 +26,6 @@ use crate::fs::{FsAssetSource, FsFontProvider, FsSceneStore};
 /// some tag has to name the directory. The most common one, announced rather
 /// than assumed.
 const DEFAULT_LOCALE: &str = "en-US";
-
-/// How the emoji face is recognized among `theme.fallbacks`.
-///
-/// §7's schema has no field for it and §12 forbids reshaping the schema now, so
-/// the family name is what identifies it — which is also how §6.3's own example
-/// reads (`"fallbacks": ["Noto Sans", "Noto Color Emoji"]`).
-const EMOJI_MARKER: &str = "emoji";
 
 /// One project, with its four ports open.
 pub struct Session {
@@ -223,53 +216,6 @@ pub struct Laid {
     pub captions: Vec<String>,
 }
 
-/// What the document asks the host to provision (§6.3).
-///
-/// Families are collected by walking the serialized document rather than the
-/// typed tree: a `FontRef` can appear in a theme token, a caption, a badge or
-/// whatever §7 grows next, and a typed walk stops covering the schema the first
-/// time someone adds a field and forgets this function.
-pub fn font_request(scene: &Scene) -> FontRequest {
-    let mut families: Vec<FamilyName> = Vec::new();
-    if let Ok(document) = serde_json::to_value(scene) {
-        collect_families(&document, &mut families);
-    }
-    families.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    families.dedup();
-
-    let emoji = scene
-        .theme
-        .fallbacks
-        .iter()
-        .find(|family| family.as_str().to_ascii_lowercase().contains(EMOJI_MARKER))
-        .cloned();
-
-    FontRequest { families, fallbacks: scene.theme.fallbacks.clone(), emoji }
-}
-
-/// Every `"family"` string anywhere in the document.
-fn collect_families(value: &serde_json::Value, into: &mut Vec<FamilyName>) {
-    match value {
-        serde_json::Value::Object(fields) => {
-            for (key, child) in fields {
-                if key == "family"
-                    && let Some(name) = child.as_str()
-                    && let Ok(family) = FamilyName::new(name)
-                {
-                    into.push(family);
-                }
-                collect_families(child, into);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_families(item, into);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn at(path: &str) -> JsonPointer {
     JsonPointer::new(path).expect("a literal pointer is valid")
 }
@@ -434,38 +380,6 @@ mod tests {
         };
 
         assert_eq!(plan.combinations().count(), 4, "§11 exports the whole matrix in one run");
-    }
-
-    #[test]
-    fn the_font_request_collects_families_from_anywhere_in_the_document() {
-        let request = font_request(&scene_of(MINIMAL));
-
-        assert!(request.families.iter().any(|family| family.as_str() == "Inter"));
-    }
-
-    #[test]
-    fn the_font_request_keeps_the_fallback_order_the_theme_gave() {
-        let request = font_request(&scene_of(MINIMAL));
-
-        assert_eq!(request.fallbacks.len(), 2);
-        assert_eq!(request.fallbacks[0].as_str(), "Noto Sans");
-    }
-
-    #[test]
-    fn the_emoji_face_is_recognized_by_its_family_name() {
-        let request = font_request(&scene_of(MINIMAL));
-
-        assert_eq!(request.emoji.expect("named in fallbacks").as_str(), "Noto Color Emoji");
-    }
-
-    #[test]
-    fn a_theme_with_no_emoji_fallback_asks_for_none() {
-        let plain = scene_of(
-            br#"{ "version": 1, "output": { "devices": ["iphone-6.9"] },
-                  "theme": { "fallbacks": ["Noto Sans"] }, "frames": [ {} ] }"#,
-        );
-
-        assert!(font_request(&plain).emoji.is_none(), "a Latin project carries no emoji face");
     }
 
     #[test]
