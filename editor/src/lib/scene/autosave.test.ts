@@ -159,3 +159,72 @@ describe('flush and stop', () => {
     expect(save).not.toHaveBeenCalled();
   });
 });
+
+describe('while a gesture is suspending it', () => {
+  /**
+   * A drag emits ~60 writes a second, and the debounce never goes quiet during
+   * a slow continuous one — so without the suspension the writes land in the
+   * middle of the gesture, racing the watcher for a document still moving.
+   */
+  it('writes nothing however long a drag runs', async () => {
+    const { store } = edited();
+    const save = vi.fn().mockResolvedValue(undefined);
+    startAutosave(store, save, { quietPeriodMs: QUIET_MS });
+
+    store.suspendAutosave();
+    for (let step = 0; step < 20; step += 1) {
+      store.setAt('/frames/0/device/scale', 0.5 + step / 100);
+      await vi.advanceTimersByTimeAsync(QUIET_MS);
+    }
+
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  /**
+   * The edit immediately before the gesture armed a timer that is still
+   * running. It is the one write the listener guard alone would not stop.
+   */
+  it('does not let a timer armed before the gesture fire in the middle of it', async () => {
+    const { store, edit } = edited();
+    const save = vi.fn().mockResolvedValue(undefined);
+    startAutosave(store, save, { quietPeriodMs: QUIET_MS });
+
+    edit();
+    await vi.advanceTimersByTimeAsync(QUIET_MS - 1);
+    store.suspendAutosave();
+    await vi.advanceTimersByTimeAsync(QUIET_MS);
+
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('writes once when the gesture ends, covering everything it moved', async () => {
+    const { store } = edited();
+    const save = vi.fn().mockResolvedValue(undefined);
+    startAutosave(store, save, { quietPeriodMs: QUIET_MS });
+
+    store.suspendAutosave();
+    store.setAt('/frames/0/device/scale', 0.9);
+    store.setAt('/frames/0/device/scale', 0.95);
+    store.resumeAutosave();
+    await vi.advanceTimersByTimeAsync(QUIET_MS);
+
+    expect(save).toHaveBeenCalledOnce();
+    expect(store.readAt('/frames/0/device/scale')).toBe(0.95);
+  });
+
+  /**
+   * `flush` means *write now*. A tab closing mid-drag should keep the value
+   * under the pointer rather than lose it to a rule about timers.
+   */
+  it('still writes when explicitly flushed', async () => {
+    const { store } = edited();
+    const save = vi.fn().mockResolvedValue(undefined);
+    const autosave = startAutosave(store, save, { quietPeriodMs: QUIET_MS });
+
+    store.suspendAutosave();
+    store.setAt('/frames/0/device/scale', 0.9);
+    await autosave.flush();
+
+    expect(save).toHaveBeenCalledOnce();
+  });
+});

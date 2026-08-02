@@ -15,11 +15,13 @@
 
 import init, { MarqueeSession } from '../lib/wasm/marquee_wasm';
 import type {
+  ExpandResponse,
   ExportResponse,
   FromWorker,
   HostErrorShape,
   PreviewResponse,
   ToWorker,
+  ValidateResponse,
 } from '../lib/render/protocol';
 
 const worker = self as unknown as DedicatedWorkerGlobalScope;
@@ -105,6 +107,25 @@ function apply(session: MarqueeSession, message: ToWorker): void {
       );
       return;
     }
+
+    case 'expandAt': {
+      const response = session.expand_at(message.scene_json, message.path) as ExpandResponse;
+      post({
+        t: 'expanded',
+        seq: message.seq,
+        value: response.value,
+        provenance: response.provenance,
+      });
+      return;
+    }
+
+    case 'validate': {
+      const response = session.validate(message.scene_json) as ValidateResponse;
+      // Answered, never announced. These describe the drawer's buffer, and the
+      // `diagnostics` listeners are showing what the canvas is painting.
+      post({ t: 'validated', seq: message.seq, diagnostics: response.diagnostics });
+      return;
+    }
   }
 }
 
@@ -124,9 +145,25 @@ function described(error: unknown): HostErrorShape {
     : { kind: 'worker-defect', message: String(error) };
 }
 
-/** Which request an error belongs to, where the message names one. */
+/**
+ * Which request an error belongs to, where the message names one.
+ *
+ * Every message that carries a sequence number is listed. `expand_at` reports
+ * an unexpandable path as a `HostError` by design, so an omission here would
+ * not be an unlabelled error — it would be a promise on the main thread that
+ * never settles, and a drag that never starts.
+ */
 function seqOf(message: ToWorker): number {
-  return message.t === 'renderPreview' || message.t === 'renderExport' ? message.req.seq : 0;
+  switch (message.t) {
+    case 'renderPreview':
+    case 'renderExport':
+      return message.req.seq;
+    case 'expandAt':
+    case 'validate':
+      return message.seq;
+    default:
+      return 0;
+  }
 }
 
 function toBuffer(bytes: Uint8Array): ArrayBuffer {

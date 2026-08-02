@@ -132,6 +132,12 @@ fn frame_art<S: AssetSource>(
 ) -> Vec<DrawOp> {
     let at = root().child("frames").child(index.to_string());
     let rect = pass.geometry.frame_rect(index);
+    // The frame's own rect, published like its elements'. The editor draws its
+    // overlay over a per-frame canvas and hit-tests against sheet-space bounds,
+    // so without this it has no way to relate the two — and working the frame's
+    // origin out in TypeScript would be laying the sheet out twice, which is
+    // the drift the whole boundary exists to prevent (constraint #4).
+    pass.bounds.insert(at.clone(), rect);
     // A frame in sheet space paints its background across the whole sheet; its
     // caption and device still belong to the frame that declared them.
     let background_area = match frame.space.unwrap_or_default() {

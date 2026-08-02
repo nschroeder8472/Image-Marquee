@@ -42,7 +42,13 @@ export default defineConfig({
   },
   preview: { headers: CROSS_ORIGIN_ISOLATION },
   test: {
-    include: ['src/**/*.test.ts', 'src/**/*.test.svelte.ts'],
+    /**
+     * `scripts/` is included because the manifest walker is the densest logic
+     * in the build, and a build script nobody can test is one that gets tested
+     * by whatever it generates — which only ever proves the output is stable,
+     * never that it is right.
+     */
+    include: ['src/**/*.test.ts', 'src/**/*.test.svelte.ts', 'scripts/**/*.test.mjs'],
     /**
      * A DOM, because `node` is not merely DOM-less here: under it the Svelte
      * plugin compiles for the server, where effects never run at all. A suite

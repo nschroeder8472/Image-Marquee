@@ -630,10 +630,24 @@ pub enum PosePreset {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PoseAngles {
+    /// §8.3's stated range. Declared here rather than in the editor's hints so
+    /// the slider and [`Scene::check_invariants`] cannot disagree about what a
+    /// legal tilt is — one bound, read by both.
+    ///
+    /// `extend`, not `range`: these are `Degrees`, and a newtype field emits a
+    /// `$ref`. `schemars` drops `range` there **silently** — the annotation
+    /// compiles, the bound never reaches the schema, and the slider is
+    /// unbounded with nothing to say why. `extend` writes the keywords beside
+    /// the reference, where a reader resolving it finds them. The three ranges
+    /// differ per axis, so they cannot live on `Degrees` itself.
+    #[schemars(extend("minimum" = -45.0, "maximum" = 45.0))]
     pub rotate_y: Degrees,
+    #[schemars(extend("minimum" = -30.0, "maximum" = 30.0))]
     pub rotate_x: Degrees,
+    #[schemars(extend("minimum" = -180.0, "maximum" = 180.0))]
     pub rotate_z: Degrees,
     /// Focal length in millimetres. Low is dramatic, high is near-orthographic.
+    #[schemars(range(min = 500.0, max = 4000.0))]
     pub focal: f32,
 }
 

@@ -4,10 +4,12 @@
 
 export { createRenderSession } from './session';
 export type {
+  Expanded,
   ExportAllRequest,
   ExportProgress,
   ExportSummary,
   HostError,
+  PreviewMeta,
   RenderSession,
   SurfaceBinding,
   WorkerLike,

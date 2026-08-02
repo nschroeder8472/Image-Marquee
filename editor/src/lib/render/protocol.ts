@@ -11,7 +11,7 @@
  * canvas the worker owns.
  */
 
-import type { ConcreteValue, Diagnostic, Rect } from '../scene/generated';
+import type { ConcreteValue, Diagnostic, Provenance, Rect } from '../scene/generated';
 
 export interface PreviewRequest {
   scene_json: string;
@@ -43,7 +43,16 @@ export type ToWorker =
   | { t: 'resizeSurface'; surfaceId: number; w: number; h: number }
   | { t: 'releaseSurface'; surfaceId: number }
   | { t: 'renderPreview'; req: PreviewRequest }
-  | { t: 'renderExport'; req: ExportRequest };
+  | { t: 'renderExport'; req: ExportRequest }
+  /**
+   * One path expanded to its concrete form — §8.2's fallback for slots layout
+   * never computed. The hot path reads `computed` off the last preview instead,
+   * because a drag cannot begin without a numeric starting position and this
+   * queues behind whatever the worker is painting.
+   */
+  | { t: 'expandAt'; seq: number; scene_json: string; path: string }
+  /** Text the drawer holds, which is not yet the document. */
+  | { t: 'validate'; seq: number; scene_json: string };
 
 export type FromWorker =
   | { t: 'ready' }
@@ -62,6 +71,14 @@ export type FromWorker =
     }
   | { t: 'exportPng'; seq: number; frame: number; slug: string; png: ArrayBuffer }
   | { t: 'diagnostics'; seq: number; items: Diagnostic[] }
+  | { t: 'expanded'; seq: number; value: ConcreteValue; provenance: Provenance }
+  /**
+   * Its own message rather than `diagnostics`, which every listener treats as
+   * the running preview's. These belong to a buffer the author is typing into
+   * and describe a document that is not on screen — announcing them would
+   * replace the canvas's complaints with a half-finished paste's.
+   */
+  | { t: 'validated'; seq: number; diagnostics: Diagnostic[] }
   /** The host called the worker wrong. Never a scene problem. */
   | { t: 'hostError'; seq: number; kind: string; message: string };
 
@@ -79,6 +96,17 @@ export interface ExportResponse {
   frame: number;
   slug: string;
   png: Uint8Array;
+  diagnostics: Diagnostic[];
+}
+
+/** What `MarqueeSession.expand_at` hands back. */
+export interface ExpandResponse {
+  value: ConcreteValue;
+  provenance: Provenance;
+}
+
+/** What `MarqueeSession.validate` hands back. */
+export interface ValidateResponse {
   diagnostics: Diagnostic[];
 }
 

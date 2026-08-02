@@ -26,7 +26,7 @@
  * export should say it is busy rather than let the preview look wedged.
  */
 
-import type { Diagnostic } from '../scene/generated';
+import type { ConcreteValue, Diagnostic, Provenance, Rect } from '../scene/generated';
 import type { Unsubscribe } from '../scene/store';
 import type { AssetEntry, FontFaceEntry, ProjectBridge } from '../bridge';
 import type {
@@ -73,6 +73,27 @@ export interface HostError {
   message: string;
 }
 
+/** One semantic value in its concrete form, and what it was before. */
+export interface Expanded {
+  value: ConcreteValue;
+  provenance: Provenance;
+}
+
+/**
+ * What a finished preview knew, beyond the pixels it painted.
+ *
+ * The main thread owns no bitmap and no layout, so this is the only way it
+ * learns where anything is. It rides back on a response the editor already
+ * awaits — a `hit_test` round trip per pointer-move would queue behind an
+ * unpreemptable render call and arrive after the pointer had moved on.
+ */
+export interface PreviewMeta {
+  /** Sheet space, so peer snapping reaches across frames (§8.4). */
+  bounds: Readonly<Record<string, Rect>>;
+  /** Chiefly `autoFit` sizes. Feeds §8.2's expansion without a round trip. */
+  computed: Readonly<Record<string, ConcreteValue>>;
+}
+
 export interface RenderSession {
   /**
    * Hands the worker canvases, at boot and afterwards.
@@ -111,7 +132,25 @@ export interface RenderSession {
     request: ExportAllRequest,
     onProgress?: (progress: ExportProgress) => void,
   ): Promise<ExportSummary>;
+  /**
+   * §8.2's fallback, for a path layout never computed.
+   *
+   * Takes the document rather than only the path: this session holds no scene,
+   * and giving it one so the argument could be dropped would make it a second
+   * place the document lives. Rejects where the path has no expandable value —
+   * `expand_at` produces one answer or none, and a drag about to start cannot
+   * proceed on a partial one.
+   */
+  expandAt(sceneJson: string, path: string): Promise<Expanded>;
+  /**
+   * Everything the document can be asked without pixels, for text that is not
+   * the document yet. A buffer that will not parse comes back as diagnostics
+   * describing why, not as a rejection.
+   */
+  validate(sceneJson: string): Promise<Diagnostic[]>;
   onDiagnostics(listener: (items: Diagnostic[]) => void): Unsubscribe;
+  /** Bounds and computed values, off every preview that finishes. */
+  onPreviewMeta(listener: (meta: PreviewMeta) => void): Unsubscribe;
   onHostError(listener: (error: HostError) => void): Unsubscribe;
   dispose(): void;
 }
@@ -132,8 +171,13 @@ export function createRenderSession(
   return new WorkerRenderSession(worker, bridge);
 }
 
+/** Why every request from here on fails. One string, so callers can match it. */
+const STOPPED = 'the preview worker stopped';
+
 class WorkerRenderSession implements RenderSession {
   #seq = 0;
+  /** Set once the worker is gone. Nothing is sent to it afterwards. */
+  #stopped = false;
   /** The request the worker is working on, if any. */
   #inFlight: number | undefined;
   /** The one request waiting behind it. A newer request replaces it. */
@@ -144,7 +188,14 @@ class WorkerRenderSession implements RenderSession {
   readonly #uploadedLocales = new Set<string>();
   readonly #diagnosticListeners = new Set<(items: Diagnostic[]) => void>();
   readonly #hostErrorListeners = new Set<(error: HostError) => void>();
+  readonly #previewMetaListeners = new Set<(meta: PreviewMeta) => void>();
   readonly #awaitingExport = new Map<number, PendingExport>();
+  /**
+   * Question-shaped requests — `expandAt` and `validate` — waiting for their
+   * answer, by sequence number. Separate from `#awaitingExport` because an
+   * export resolves with bytes and these resolve with the message itself.
+   */
+  readonly #awaitingAnswer = new Map<number, PendingAnswer>();
   /**
    * Diagnostics arrive on their own message, ahead of the PNG. Held by
    * sequence number so an export summary reports what its own render found —
@@ -245,12 +296,29 @@ class WorkerRenderSession implements RenderSession {
   }
 
   requestPreview(request: Omit<PreviewRequest, 'seq'>): void {
+    if (this.#stopped) {
+      // Nothing would ever paint it, and the in-flight slot it claimed would
+      // never be released — so every later request would pile up as `#pending`
+      // behind a call that cannot finish.
+      return;
+    }
     const next: PreviewRequest = { ...request, seq: ++this.#seq };
 
     if (this.#inFlight !== undefined) {
-      // Replaces whatever was waiting. Queueing instead is how a drag falls
-      // further and further behind the pointer.
-      this.#pending = next;
+      // Replaces whatever was waiting — queueing instead is how a drag falls
+      // further and further behind the pointer. The *frames* are merged rather
+      // than replaced, though: "latest wins" is about the newest scene, not
+      // about forgetting what still needs repainting. The caller cleared its
+      // dirty set when it asked, so a frame dropped here is never asked for
+      // again and simply stays blank for the rest of the session.
+      this.#pending = {
+        ...next,
+        frames: union(this.#pending?.frames, next.frames),
+        // The surfaces have to come along with the frames. A merged request
+        // that asks for a frame the newest caller did not list a surface for
+        // is a `unknown-surface` host error, and the whole request fails.
+        surfaces: surfacesFor(this.#pending?.surfaces, next.surfaces),
+      };
       return;
     }
 
@@ -297,9 +365,35 @@ class WorkerRenderSession implements RenderSession {
     return { written, diagnostics };
   }
 
+  async expandAt(sceneJson: string, path: string): Promise<Expanded> {
+    const answer = await this.#ask('expanded', (seq) => ({
+      t: 'expandAt',
+      seq,
+      scene_json: sceneJson,
+      path,
+    }));
+
+    return { value: answer.value, provenance: answer.provenance };
+  }
+
+  async validate(sceneJson: string): Promise<Diagnostic[]> {
+    const answer = await this.#ask('validated', (seq) => ({
+      t: 'validate',
+      seq,
+      scene_json: sceneJson,
+    }));
+
+    return answer.diagnostics;
+  }
+
   onDiagnostics(listener: (items: Diagnostic[]) => void): Unsubscribe {
     this.#diagnosticListeners.add(listener);
     return () => this.#diagnosticListeners.delete(listener);
+  }
+
+  onPreviewMeta(listener: (meta: PreviewMeta) => void): Unsubscribe {
+    this.#previewMetaListeners.add(listener);
+    return () => this.#previewMetaListeners.delete(listener);
   }
 
   onHostError(listener: (error: HostError) => void): Unsubscribe {
@@ -311,6 +405,7 @@ class WorkerRenderSession implements RenderSession {
     this.#pending = undefined;
     this.#diagnosticListeners.clear();
     this.#hostErrorListeners.clear();
+    this.#previewMetaListeners.clear();
     this.#abandon();
     this.#exportDiagnostics.clear();
     this.worker.terminate();
@@ -321,7 +416,43 @@ class WorkerRenderSession implements RenderSession {
     this.worker.postMessage({ t: 'renderPreview', req: request });
   }
 
+  /**
+   * Sends one question and waits for the message that answers it.
+   *
+   * Deliberately outside the preview coalescing: a superseded preview is stale
+   * pixels nobody wants, but a superseded question is a caller left waiting
+   * forever. These queue in the worker behind whatever it is painting, which is
+   * why neither of them is on a hot path.
+   */
+  #ask<T extends FromWorker['t']>(
+    expected: T,
+    compose: (seq: number) => ToWorker,
+  ): Promise<Extract<FromWorker, { t: T }>> {
+    if (this.#stopped) {
+      return Promise.reject(new Error(STOPPED));
+    }
+    const seq = ++this.#seq;
+
+    return new Promise((resolve, reject) => {
+      this.#awaitingAnswer.set(seq, {
+        resolve: (message) => {
+          if (message.t !== expected) {
+            reject(new Error(`request ${seq} expected ${expected} and got ${message.t}`));
+            return;
+          }
+          resolve(message as Extract<FromWorker, { t: T }>);
+        },
+        reject,
+      });
+      this.worker.postMessage(compose(seq));
+    });
+  }
+
   #exportFrame(request: ExportRequest): Promise<ExportedFrame> {
+    if (this.#stopped) {
+      return Promise.reject(new Error(STOPPED));
+    }
+
     return new Promise((resolve, reject) => {
       this.#awaitingExport.set(request.seq, { resolve, reject });
       this.worker.postMessage({ t: 'renderExport', req: request });
@@ -329,13 +460,24 @@ class WorkerRenderSession implements RenderSession {
   }
 
   /**
-   * The worker died. Nothing it held will ever answer, so everything waiting
-   * on it is failed rather than left to wait forever — an export loop with no
-   * way out reports neither success nor failure, which is the worst of both.
+   * The worker died, or was disposed of. Nothing it held will ever answer, so
+   * everything waiting on it is failed rather than left to wait forever — an
+   * export loop with no way out reports neither success nor failure, which is
+   * the worst of both.
+   *
+   * The flag matters as much as the loop. Failing what is outstanding empties
+   * the room; it does not lock the door, and every caller *after* this point
+   * would otherwise post into a worker that is gone and wait forever. A drag
+   * that never starts, with nothing on screen to say why.
    */
   #abandon(): void {
+    this.#stopped = true;
+
     for (const seq of [...this.#awaitingExport.keys()]) {
-      this.#failExport(seq, 'the preview worker stopped');
+      this.#failExport(seq, STOPPED);
+    }
+    for (const seq of [...this.#awaitingAnswer.keys()]) {
+      this.#failAnswer(seq, STOPPED);
     }
     this.#inFlight = undefined;
     this.#pending = undefined;
@@ -357,11 +499,20 @@ class WorkerRenderSession implements RenderSession {
         return;
 
       case 'previewPainted':
+        // Announced for every response, superseded or not. The worker answers
+        // in the order it was asked, so the last one to arrive is the newest —
+        // and a superseded response still describes a layout that existed.
+        this.#publish({ bounds: message.bounds, computed: message.computed });
         this.#settle(message.seq);
         return;
 
       case 'exportPng':
         this.#finishExport(message.seq, { slug: message.slug, png: message.png });
+        return;
+
+      case 'expanded':
+      case 'validated':
+        this.#answer(message.seq, message);
         return;
 
       case 'hostError':
@@ -372,9 +523,30 @@ class WorkerRenderSession implements RenderSession {
           listener({ kind: message.kind, message: message.message });
         }
         this.#failExport(message.seq, `${message.kind}: ${message.message}`);
+        this.#failAnswer(message.seq, `${message.kind}: ${message.message}`);
         this.#settle(message.seq);
         return;
     }
+  }
+
+  #answer(seq: number, message: FromWorker): void {
+    const waiting = this.#awaitingAnswer.get(seq);
+    if (!waiting) {
+      return;
+    }
+
+    this.#awaitingAnswer.delete(seq);
+    waiting.resolve(message);
+  }
+
+  #failAnswer(seq: number, reason: string): void {
+    const waiting = this.#awaitingAnswer.get(seq);
+    if (!waiting) {
+      return;
+    }
+
+    this.#awaitingAnswer.delete(seq);
+    waiting.reject(new Error(`request ${seq} failed: ${reason}`));
   }
 
   #finishExport(seq: number, produced: { slug: string; png: ArrayBuffer }): void {
@@ -423,6 +595,12 @@ class WorkerRenderSession implements RenderSession {
       listener(items);
     }
   }
+
+  #publish(meta: PreviewMeta): void {
+    for (const listener of this.#previewMetaListeners) {
+      listener(meta);
+    }
+  }
 }
 
 interface ExportedFrame {
@@ -433,5 +611,35 @@ interface ExportedFrame {
 
 interface PendingExport {
   resolve: (frame: ExportedFrame) => void;
+  reject: (error: Error) => void;
+}
+
+/**
+ * Frames from a superseded request and its replacement, in painting order.
+ *
+ * Numeric, because the default comparator is lexicographic and frame 10 would
+ * repaint between 1 and 2.
+ */
+function union(previous: readonly number[] | undefined, next: readonly number[]): number[] {
+  return [...new Set([...(previous ?? []), ...next])].sort((left, right) => left - right);
+}
+
+/**
+ * Frame→surface pairs from a superseded request and its replacement.
+ *
+ * The newest wins where both name a frame: a slot that remounted arrives under
+ * a new surface id, and the older pairing points at one the worker has already
+ * released.
+ */
+function surfacesFor(
+  previous: readonly [number, number][] | undefined,
+  next: readonly [number, number][],
+): [number, number][] {
+  const merged = new Map<number, number>([...(previous ?? []), ...next]);
+  return [...merged].sort(([left], [right]) => left - right);
+}
+
+interface PendingAnswer {
+  resolve: (message: FromWorker) => void;
   reject: (error: Error) => void;
 }

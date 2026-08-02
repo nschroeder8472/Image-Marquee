@@ -6,6 +6,9 @@
 //! by the store (§5.5). Both return diagnostics rather than failing: the editor
 //! shows them, the CLI turns errors into an exit code.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,7 +67,14 @@ impl Scene {
         self.check_version(&mut diagnostics);
         self.check_frames_present(&mut diagnostics);
         self.check_devices_resolve(catalog, &mut diagnostics);
-        self.check_tokens_resolve(&mut diagnostics);
+
+        // Serialized once for both walkers. This runs on every preview, and
+        // two full serializations of the document per frame is a cost on the
+        // one path §3.2 budgets at 16.7 ms.
+        if let Ok(document) = serde_json::to_value(self) {
+            self.check_tokens_resolve(&document, &mut diagnostics);
+            check_ranges(&document, &mut diagnostics);
+        }
 
         diagnostics
     }
@@ -137,15 +147,12 @@ impl Scene {
     /// The cost is that a font token used where a colour belongs passes here.
     /// Resolution catches that, because it is the stage that knows which kind
     /// each slot wants.
-    fn check_tokens_resolve(&self, into: &mut Vec<Diagnostic>) {
-        let Ok(document) = serde_json::to_value(self) else {
-            return;
-        };
+    fn check_tokens_resolve(&self, document: &Value, into: &mut Vec<Diagnostic>) {
         let defined = |name: &TokenName| {
             self.theme.palette.contains_key(name) || self.theme.fonts.contains_key(name)
         };
 
-        for (path, name) in token_references(&document, &root()) {
+        for (path, name) in token_references(document, &root()) {
             if !defined(&name) {
                 into.push(
                     Diagnostic::error(
@@ -158,6 +165,246 @@ impl Scene {
             }
         }
     }
+}
+
+/// How many `$ref` and optionality layers one slot may be wrapped in.
+const MAX_SCHEMA_UNWRAP: usize = 8;
+
+/// The published schema, built once.
+///
+/// `check_invariants` runs on every preview, and `schema_for!` is not cheap —
+/// rebuilding it per frame would spend the §3.2 budget describing the document
+/// instead of drawing it.
+fn schema_document() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| serde_json::to_value(Scene::json_schema()).unwrap_or(Value::Null))
+}
+
+/// Reports every number the document holds outside the bounds its slot declares.
+///
+/// Walks the document against the *schema* rather than over the typed tree, for
+/// the same reason `check_tokens_resolve` walks the serialized form: a typed
+/// check would have to name each bounded field, and would stop covering the
+/// schema the first time someone added a bound without also editing this file.
+/// Reading the bounds from the schema makes the annotation itself the check —
+/// and the inspector's slider reads that same annotation, so a value this
+/// rejects is one the slider could never have produced.
+fn check_ranges(document: &Value, into: &mut Vec<Diagnostic>) {
+    let schema = schema_document();
+
+    for found in out_of_range(document, schema, schema, &root(), 0) {
+        into.push(
+            Diagnostic::warning(
+                found.at,
+                DiagnosticCode::ValueOutOfRange { min: found.min, max: found.max },
+                format!("{} is outside the range {}…{}", found.value, found.min, found.max),
+            )
+            .with_hint(format!("use a value between {} and {}", found.min, found.max)),
+        );
+    }
+}
+
+/// One number outside its declared bounds, and where it is.
+struct OutOfRange {
+    at: JsonPointer,
+    value: f64,
+    min: f64,
+    max: f64,
+}
+
+fn out_of_range(
+    value: &Value,
+    schema: &Value,
+    root_schema: &Value,
+    at: &JsonPointer,
+    depth: usize,
+) -> Vec<OutOfRange> {
+    if depth > MAX_SCHEMA_UNWRAP {
+        return Vec::new();
+    }
+    let schema = dereferenced(schema, root_schema);
+    let schema = schema.as_ref();
+
+    if let Some(branches) = union_branches(schema) {
+        return match chosen(&branches, value, root_schema) {
+            Some(branch) => out_of_range(value, branch.as_ref(), root_schema, at, depth + 1),
+            None => Vec::new(),
+        };
+    }
+
+    match value {
+        Value::Number(number) => bounds_broken(number.as_f64(), schema, at),
+        Value::Object(fields) => fields
+            .iter()
+            .filter_map(|(key, child)| Some((key, child, member_schema(schema, key)?)))
+            .flat_map(|(key, child, child_schema)| {
+                out_of_range(child, child_schema, root_schema, &at.child(key), depth + 1)
+            })
+            .collect(),
+        Value::Array(items) => schema
+            .get("items")
+            .map(|item_schema| {
+                items
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, child)| {
+                        out_of_range(
+                            child,
+                            item_schema,
+                            root_schema,
+                            &at.child(index.to_string()),
+                            depth + 1,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn bounds_broken(value: Option<f64>, schema: &Value, at: &JsonPointer) -> Vec<OutOfRange> {
+    let (Some(value), Some(min), Some(max)) = (
+        value,
+        schema.get("minimum").and_then(Value::as_f64),
+        schema.get("maximum").and_then(Value::as_f64),
+    ) else {
+        return Vec::new();
+    };
+
+    if value < min || value > max {
+        vec![OutOfRange { at: at.clone(), value, min, max }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Follows a `$ref`, keeping the keywords declared beside it.
+///
+/// The siblings are the point: a bound on a newtype field is written next to
+/// the reference rather than inside the definition, because the definition is
+/// shared — `Degrees` is a tilt here and a gradient angle there.
+///
+/// Borrows unless there is something to merge. Most nodes carry no `$ref` at
+/// all, and this is called at every node of every document on the preview path
+/// — cloning each subtree on the way past cost 23× the whole check.
+fn dereferenced<'a>(schema: &'a Value, root_schema: &'a Value) -> Cow<'a, Value> {
+    let Some(reference) = schema.get("$ref").and_then(Value::as_str) else {
+        return Cow::Borrowed(schema);
+    };
+    let Some(name) = reference.strip_prefix("#/$defs/") else {
+        return Cow::Borrowed(schema);
+    };
+    let Some(target) = root_schema.pointer(&format!("/$defs/{name}")) else {
+        return Cow::Borrowed(schema);
+    };
+
+    let siblings = schema.as_object().is_some_and(|node| node.len() > 1);
+    if !siblings {
+        return Cow::Borrowed(target);
+    }
+
+    let mut merged = target.clone();
+    if let (Some(into), Some(from)) = (merged.as_object_mut(), schema.as_object()) {
+        for (key, value) in from.iter().filter(|(key, _)| key.as_str() != "$ref") {
+            into.insert(key.clone(), value.clone());
+        }
+    }
+    Cow::Owned(merged)
+}
+
+/// The branches of a union, without the `null` arm optionality adds.
+fn union_branches(schema: &Value) -> Option<Vec<&Value>> {
+    let branches = schema.get("anyOf").or_else(|| schema.get("oneOf"))?.as_array()?;
+
+    Some(
+        branches
+            .iter()
+            .filter(|branch| branch.get("type").and_then(Value::as_str) != Some("null"))
+            .collect(),
+    )
+}
+
+/// Which branch of a union this value is.
+///
+/// A discriminated union names itself — one property with a `const` the
+/// document repeats — and that is checked first, because several branches of
+/// `Background` are objects and only one of them is the one in hand. Everything
+/// else falls back to the JSON type, which is enough to tell a preset name from
+/// the angles it expands to.
+fn chosen<'a>(
+    branches: &[&'a Value],
+    value: &Value,
+    root_schema: &'a Value,
+) -> Option<Cow<'a, Value>> {
+    // One branch is optionality, not a choice — `Option<Pose>` is a union of
+    // one thing. Nothing to decide, and testing anyway would reject it: `Pose`
+    // is itself a union, and a union is neither an object nor a string.
+    if let [only] = branches {
+        return Some(dereferenced(only, root_schema));
+    }
+
+    let resolved = || branches.iter().map(|branch| dereferenced(branch, root_schema));
+
+    if let Some(fields) = value.as_object() {
+        if let Some(found) = resolved().find(|branch| discriminates(branch, fields)) {
+            return Some(found);
+        }
+    }
+
+    resolved().find(|branch| accepts(branch, value, root_schema))
+}
+
+fn discriminates(branch: &Value, fields: &serde_json::Map<String, Value>) -> bool {
+    branch
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| {
+            properties.iter().any(|(key, schema)| {
+                schema.get("const").is_some_and(|constant| fields.get(key) == Some(constant))
+            })
+        })
+}
+
+fn accepts(branch: &Value, value: &Value, root_schema: &Value) -> bool {
+    // A branch that is itself a union accepts whatever any of its own branches
+    // does. `Shadow` is a preset or a spec, and either can sit inside another
+    // union without the outer one having to know.
+    if let Some(nested) = union_branches(branch) {
+        return nested
+            .iter()
+            .any(|inner| accepts(dereferenced(inner, root_schema).as_ref(), value, root_schema));
+    }
+
+    match value {
+        Value::Object(_) => {
+            branch.get("properties").is_some() || branch.get("additionalProperties").is_some()
+        }
+        Value::Array(_) => declares(branch, "array"),
+        Value::Number(_) => declares(branch, "number") || declares(branch, "integer"),
+        Value::String(_) => declares(branch, "string"),
+        Value::Bool(_) => declares(branch, "boolean"),
+        Value::Null => false,
+    }
+}
+
+/// Whether a schema node declares a type, spelled either way `schemars` writes
+/// it — a bare string, or a list when the slot is optional.
+fn declares(schema: &Value, wanted: &str) -> bool {
+    match schema.get("type") {
+        Some(Value::String(name)) => name == wanted,
+        Some(Value::Array(names)) => names.iter().any(|name| name.as_str() == Some(wanted)),
+        _ => false,
+    }
+}
+
+/// The schema for one member of an object: a declared property, or the value
+/// shape of a map.
+fn member_schema<'a>(schema: &'a Value, key: &str) -> Option<&'a Value> {
+    schema
+        .get("properties")
+        .and_then(|properties| properties.get(key))
+        .or_else(|| schema.get("additionalProperties"))
 }
 
 /// Pre-render store rules: frame count and per-device dimensions (§5.5).
@@ -223,6 +470,7 @@ fn token_references(value: &Value, at: &JsonPointer) -> Vec<(JsonPointer, TokenN
 mod tests {
     use super::*;
     use crate::devices::{Bezel, DeviceSpec};
+    use crate::diagnostics::Severity;
     use crate::values::{DeviceId, Rgba};
 
     fn catalog_with(id: &str) -> DeviceCatalog {
@@ -374,6 +622,135 @@ mod tests {
         let diagnostics = check_compliance(&scene, &catalog);
 
         assert_eq!(codes(&diagnostics), vec![&DiagnosticCode::MissingStoreSize]);
+    }
+
+    // ------------------------------------------------------------- ranges --
+
+    fn scene_with_device(device: &str) -> Scene {
+        scene_from(&format!(
+            r#"{{ "version": 1, "output": {{ "devices": ["test-device"] }},
+                  "frames": [ {{ "device": {device} }} ] }}"#
+        ))
+    }
+
+    fn range_complaints(scene: &Scene) -> Vec<Diagnostic> {
+        scene
+            .check_invariants(&catalog_with("test-device"))
+            .into_iter()
+            .filter(|found| matches!(found.code, DiagnosticCode::ValueOutOfRange { .. }))
+            .collect()
+    }
+
+    /// §8.3 states the ranges. Each is annotated in the schema, and the walk
+    /// reads them from there — so this is asserting the requirement, not the
+    /// annotation.
+    #[test]
+    fn a_tilt_beyond_the_stated_range_is_reported() {
+        let scene = scene_with_device(
+            r#"{ "pose": { "rotateY": 60.0, "rotateX": 0.0, "rotateZ": 0.0, "focal": 2000.0 } }"#,
+        );
+
+        let complaints = range_complaints(&scene);
+
+        assert_eq!(complaints.len(), 1, "unexpected: {complaints:?}");
+        assert_eq!(complaints[0].path.as_str(), "/frames/0/device/pose/rotateY");
+        assert_eq!(complaints[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn each_axis_carries_its_own_range() {
+        let scene = scene_with_device(
+            r#"{ "pose": { "rotateY": 40.0, "rotateX": 40.0, "rotateZ": 40.0, "focal": 2000.0 } }"#,
+        );
+
+        let complaints = range_complaints(&scene);
+
+        // 40° is legal tilt and legal roll, and beyond the stated pitch.
+        assert_eq!(complaints.len(), 1, "unexpected: {complaints:?}");
+        assert_eq!(complaints[0].path.as_str(), "/frames/0/device/pose/rotateX");
+    }
+
+    #[test]
+    fn a_scale_beyond_the_stated_range_is_reported() {
+        let scene = scene_with_device(r#"{ "scale": 3.0 }"#);
+
+        let complaints = range_complaints(&scene);
+
+        assert_eq!(complaints.len(), 1, "unexpected: {complaints:?}");
+        assert_eq!(complaints[0].path.as_str(), "/frames/0/device/scale");
+    }
+
+    #[test]
+    fn a_value_inside_the_range_is_not_reported() {
+        let scene = scene_with_device(r#"{ "scale": 1.0 }"#);
+
+        assert!(range_complaints(&scene).is_empty());
+    }
+
+    #[test]
+    fn a_bound_is_inclusive_at_both_ends() {
+        let scene = scene_with_device(
+            r#"{ "pose": { "rotateY": 45.0, "rotateX": -30.0, "rotateZ": 180.0, "focal": 500.0 } }"#,
+        );
+
+        assert!(range_complaints(&scene).is_empty());
+    }
+
+    /// A preset is a string; the angles are an object. The walk has to pick the
+    /// right arm of the union before any bound applies to anything.
+    #[test]
+    fn a_pose_preset_is_not_measured_against_the_angle_ranges() {
+        let scene = scene_with_device(r#"{ "pose": "iso-left" }"#);
+
+        assert!(range_complaints(&scene).is_empty());
+    }
+
+    /// `defaults` is the same type as a frame, so it is bounded the same way.
+    #[test]
+    fn the_defaults_are_checked_as_well_as_the_frames() {
+        let scene = scene_from(
+            r#"{ "version": 1, "output": { "devices": ["test-device"] },
+                 "defaults": { "device": { "scale": 5.0 } }, "frames": [ {} ] }"#,
+        );
+
+        let complaints = range_complaints(&scene);
+
+        assert_eq!(complaints.len(), 1, "unexpected: {complaints:?}");
+        assert_eq!(complaints[0].path.as_str(), "/defaults/device/scale");
+    }
+
+    /// Constraint #13: a draft degrades rather than refuses. An out-of-range
+    /// value still renders — it is reported so the author can see why the
+    /// inspector's slider could not have produced it.
+    #[test]
+    fn an_out_of_range_value_does_not_make_the_document_invalid() {
+        let scene = scene_with_device(r#"{ "scale": 3.0 }"#);
+
+        let diagnostics = scene.check_invariants(&catalog_with("test-device"));
+
+        assert!(diagnostics.iter().all(|found| found.severity == Severity::Warning));
+    }
+
+    /// The guard against a bound that compiles and never reaches the schema.
+    ///
+    /// `schemars` drops `range` on a newtype field silently, which is how the
+    /// three pose angles were annotated and unbounded at the same time. Nothing
+    /// about that is visible in the Rust source, so the assertion is made
+    /// against the emitted schema.
+    #[test]
+    fn every_range_stated_by_the_spec_reaches_the_schema() {
+        let schema = schema_document();
+        let bounds = |pointer: &str| {
+            let node = schema.pointer(pointer).unwrap_or_else(|| panic!("{pointer} is in the schema"));
+            let node = dereferenced(node, schema);
+            (node.get("minimum").and_then(Value::as_f64), node.get("maximum").and_then(Value::as_f64))
+        };
+
+        assert_eq!(bounds("/$defs/PoseAngles/properties/rotateY"), (Some(-45.0), Some(45.0)));
+        assert_eq!(bounds("/$defs/PoseAngles/properties/rotateX"), (Some(-30.0), Some(30.0)));
+        assert_eq!(bounds("/$defs/PoseAngles/properties/rotateZ"), (Some(-180.0), Some(180.0)));
+        assert_eq!(bounds("/$defs/PoseAngles/properties/focal"), (Some(500.0), Some(4000.0)));
+        assert_eq!(bounds("/$defs/DeviceElement/properties/scale"), (Some(0.2), Some(2.0)));
     }
 
     #[test]

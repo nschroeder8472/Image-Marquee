@@ -88,6 +88,11 @@ export type DiagnosticCode =
       feature: string;
     }
   | {
+      code: 'value-out-of-range';
+      max: number;
+      min: number;
+    }
+  | {
       code: 'frame-count-exceeded';
       count: number;
     }
@@ -337,6 +342,18 @@ export interface PoseAngles {
    */
   focal: number;
   rotateX: Degrees;
+  /**
+   * §8.3's stated range. Declared here rather than in the editor's hints so
+   * the slider and [`Scene::check_invariants`] cannot disagree about what a
+   * legal tilt is — one bound, read by both.
+   *
+   * `extend`, not `range`: these are `Degrees`, and a newtype field emits a
+   * `$ref`. `schemars` drops `range` there **silently** — the annotation
+   * compiles, the bound never reaches the schema, and the slider is
+   * unbounded with nothing to say why. `extend` writes the keywords beside
+   * the reference, where a reader resolving it finds them. The three ranges
+   * differ per axis, so they cannot live on `Degrees` itself.
+   */
   rotateY: Degrees;
   rotateZ: Degrees;
 }
@@ -547,6 +564,10 @@ export interface DeviceElement {
   glare?: Glare | null;
   pose?: Pose | null;
   position?: Position | null;
+  /**
+   * §8.3's stated range, single-sourced here for the same reason as the
+   * pose angles: the inspector's slider reads it out of the schema.
+   */
   scale?: number | null;
   shadow?: Shadow | null;
   /**

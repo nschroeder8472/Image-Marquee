@@ -47,8 +47,13 @@ function fakeSession() {
     resizeSurface: vi.fn(),
     requestPreview: vi.fn(),
     exportAll: vi.fn<RenderSession['exportAll']>(async () => ({ written: 0, diagnostics: [] })),
+    expandAt: vi.fn<RenderSession['expandAt']>(async () => {
+      throw new Error('expandAt is not part of this test');
+    }),
+    validate: vi.fn<RenderSession['validate']>(async () => []),
     onDiagnostics: vi.fn(() => () => {}),
     onHostError: vi.fn(() => () => {}),
+    onPreviewMeta: vi.fn(() => () => {}),
     dispose: vi.fn(),
   } satisfies RenderSession;
 }

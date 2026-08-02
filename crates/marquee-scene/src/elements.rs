@@ -171,7 +171,10 @@ pub struct DeviceElement {
     pub source_inset: Option<Inset>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<Pose>,
+    /// §8.3's stated range, single-sourced here for the same reason as the
+    /// pose angles: the inspector's slider reads it out of the schema.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.2, max = 2.0))]
     pub scale: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<Position>,
