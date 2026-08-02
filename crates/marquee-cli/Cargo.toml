@@ -1,6 +1,6 @@
 [package]
 name = "marquee-cli"
-description = "The `marquee` command: render, validate, init, devices, fonts."
+description = "The `marquee` command: render, validate, serve, init, devices, fonts."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,11 +11,22 @@ name = "marquee"
 path = "src/main.rs"
 
 [dependencies]
+# `serve` is a module here rather than its own crate: one caller, one
+# implementation, and §4.1 makes it the same binary either way. Extract in
+# Phase 6 if `/mcp` and the stdio verb genuinely need shared handlers.
+axum = { version = "0.8.7", features = ["ws"] }
 clap = { version = "4.6.5", features = ["derive"] }
+futures-util = { version = "0.3.31", default-features = false }
 marquee-render = { path = "../marquee-render" }
 marquee-scene = { path = "../marquee-scene" }
+notify = "8.2.0"
+serde = { workspace = true }
 serde_json.workspace = true
+tokio = { version = "1.48.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+tower-http = { version = "0.6.7", features = ["fs", "set-header"] }
 
 [dev-dependencies]
 image = { version = "0.25.9", default-features = false, features = ["png"] }
 png = "0.18.1"
+# Drives the router directly, so every route test runs without a socket.
+tower = { version = "0.5.2", features = ["util"] }

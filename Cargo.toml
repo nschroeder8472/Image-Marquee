@@ -4,6 +4,7 @@ members = [
     "crates/marquee-scene",
     "crates/marquee-render",
     "crates/marquee-cli",
+    "crates/marquee-wasm",
 ]
 
 [workspace.package]

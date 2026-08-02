@@ -1,0 +1,26 @@
+{
+  "name": "marquee-editor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "gen:types": "node scripts/generate-types.mjs",
+    "check:types": "node scripts/generate-types.mjs --check",
+    "check:ts": "svelte-check --tsconfig ./tsconfig.json",
+    "build:wasm": "cargo build -p marquee-wasm --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/lib/wasm ../target/wasm32-unknown-unknown/release/marquee_wasm.wasm",
+    "build:wasm-node": "cargo build -p marquee-wasm --target wasm32-unknown-unknown --release && wasm-bindgen --target nodejs --out-dir src/lib/wasm-node ../target/wasm32-unknown-unknown/release/marquee_wasm.wasm",
+    "check:identity": "cargo build -p marquee-cli --release && npm run build:wasm-node && node scripts/byte-identity.mjs",
+    "dev": "vite",
+    "build": "vite build",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^6.2.4",
+    "happy-dom": "^20.11.1",
+    "json-schema-to-typescript": "15.0.4",
+    "svelte": "^5.56.8",
+    "svelte-check": "^4.7.4",
+    "typescript": "5.9.3",
+    "vite": "^7.3.6",
+    "vitest": "^3.2.7"
+  }
+}

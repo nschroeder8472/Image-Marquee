@@ -35,6 +35,22 @@ impl AssetId {
     pub fn to_hex(self) -> String {
         self.0.iter().map(|byte| format!("{byte:02x}")).collect()
     }
+
+    /// The inverse, for a host whose upload index is hex strings — the browser
+    /// asks `has_asset(hash)` before re-sending a file it already uploaded.
+    /// `None` for anything that is not 32 bytes of hex.
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        if hex.len() != 64 {
+            return None;
+        }
+
+        let mut bytes = [0u8; 32];
+        for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            let pair = std::str::from_utf8(pair).ok()?;
+            *byte = u8::from_str_radix(pair, 16).ok()?;
+        }
+        Some(Self(bytes))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,7 +86,9 @@ pub struct Bitmap {
 /// Sources here are store screenshots and background art. App Store Connect
 /// caps a screenshot at 2868 × 1320 (§5.5), so 20 MB is far above anything the
 /// product legitimately consumes while staying trivially manageable in memory.
-const MAX_ENCODED_BYTES: usize = 20 * 1024 * 1024;
+/// Public so a host can refuse an upload at the door rather than accepting
+/// bytes this crate will not decode.
+pub const MAX_ENCODED_BYTES: usize = 20 * 1024 * 1024;
 
 /// The largest image this crate will decode, in pixels.
 ///
@@ -150,6 +168,17 @@ impl<S: AssetSource> AssetCache<S> {
         self.encoded.borrow_mut().insert(id, (bytes, meta.source_space));
         self.by_ref.borrow_mut().insert(asset.clone(), meta);
         Outcome::ok(meta)
+    }
+
+    /// Drops what this reference resolved to, so the next `meta` asks the host
+    /// again.
+    ///
+    /// A path is not content: the browser's Flow J drops a *different* file on
+    /// a slot that already has one, and the memo would otherwise keep serving
+    /// the previous screenshot's size and pixels. The decoded bitmaps stay —
+    /// they are keyed by content, so nothing about them went stale.
+    pub fn forget(&self, asset: &AssetRef) {
+        self.by_ref.borrow_mut().remove(asset);
     }
 
     /// Full decode, converted to sRGB and memoized. Only `raster/` calls this.
@@ -425,6 +454,32 @@ mod tests {
         cache.meta(&asset());
 
         assert_eq!(cache.source.reads.get(), 1, "layout calls meta on every slider tick");
+    }
+
+    /// Flow J drops a different screenshot on a slot that already has one. The
+    /// memo is keyed by path, so without this the new file is never read.
+    #[test]
+    fn forgetting_a_reference_makes_the_next_meta_ask_again() {
+        let cache = cache(4, 4);
+
+        cache.meta(&asset());
+        cache.forget(&asset());
+        cache.meta(&asset());
+
+        assert_eq!(cache.source.reads.get(), 2);
+    }
+
+    #[test]
+    fn an_id_survives_the_round_trip_through_hex() {
+        let id = AssetId::of(b"screenshot bytes");
+
+        assert_eq!(AssetId::from_hex(&id.to_hex()), Some(id));
+    }
+
+    #[test]
+    fn a_hash_the_host_mistyped_is_not_an_id() {
+        assert_eq!(AssetId::from_hex("beef"), None, "too short");
+        assert_eq!(AssetId::from_hex(&"z".repeat(64)), None, "not hex");
     }
 
     #[test]

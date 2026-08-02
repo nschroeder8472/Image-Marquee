@@ -6,6 +6,7 @@
 //! `Vec<Diagnostic>` carrying severity, a JSON Pointer and a fix hint is what
 //! the CLI turns into an exit code and the MCP layer turns into paths.
 
+use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::values::{JsonPointer, SizePx};
@@ -70,7 +71,7 @@ impl<T> Outcome<T> {
 
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct Diagnostic {
     pub severity: Severity,
     /// Where in the document, e.g. `/frames/3/caption`. The MCP contract (§9.2)
@@ -97,14 +98,14 @@ impl Diagnostic {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Severity {
     Error,
     Warning,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "code", rename_all = "kebab-case")]
 pub enum DiagnosticCode {
     /// A key the schema does not define. Always a warning — models hallucinate
