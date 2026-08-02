@@ -11,5 +11,11 @@ name = "marquee"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4.6.5", features = ["derive"] }
 marquee-render = { path = "../marquee-render" }
 marquee-scene = { path = "../marquee-scene" }
+serde_json.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+png = "0.18.1"

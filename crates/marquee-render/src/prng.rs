@@ -5,6 +5,12 @@
 //! silently change every seeded background and invalidate every golden image
 //! (constraint #3). Xorshift64* is eight lines, and those eight lines are the
 //! guarantee.
+//!
+//! At the crate root rather than inside `layout/` because both layers need it —
+//! `layout::background` places mesh blobs with it and `raster::texture` grains
+//! with it — and `raster/` is permitted to import the `DrawList` IR from
+//! `layout/` and nothing else. A determinism primitive shared by two layers
+//! belongs to neither.
 
 use marquee_scene::Seed;
 

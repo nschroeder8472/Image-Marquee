@@ -12,7 +12,7 @@ use marquee_scene::{
 use crate::assets::AssetMeta;
 use crate::layout::geometry::point_in;
 use crate::layout::ir::{Affine, BlendMode, ColorStop, DrawOp, ImageAdjust, LayerEffect, Paint, PathData};
-use crate::layout::prng::Prng;
+use crate::prng::Prng;
 use crate::layout::{Pass, placeholder};
 use crate::ports::AssetSource;
 

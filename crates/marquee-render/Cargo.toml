@@ -10,7 +10,9 @@ license.workspace = true
 blake3 = { version = "1.8.5", default-features = false }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
 marquee-scene = { path = "../marquee-scene" }
+png = "0.18.1"
 rustybuzz = { version = "0.20.1", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
 
 [dev-dependencies]
