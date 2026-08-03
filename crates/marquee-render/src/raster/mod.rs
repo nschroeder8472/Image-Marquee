@@ -14,15 +14,16 @@ mod glyphs;
 mod paint;
 mod path;
 mod texture;
+mod warp;
 
 use marquee_scene::{Diagnostic, DiagnosticCode, JsonPointer, Outcome, Point, Rect, SizePx};
 use tiny_skia::{
-    BlendMode, FillRule, IntRect, Mask, Paint, Pattern, Pixmap, PixmapPaint, SpreadMode, Transform,
+    BlendMode, FillRule, IntRect, Mask, Paint, Pixmap, PixmapPaint, Transform,
 };
 
 use crate::assets::AssetCache;
 use crate::fonts::{FontSet, Outliner};
-use crate::layout::ir::{DrawOp, FrameDrawList, LayerEffect, MeshCell};
+use crate::layout::ir::{DrawOp, FrameDrawList, LayerEffect, MeshCell, Quad};
 use crate::ports::AssetSource;
 use crate::raster::paint::Images;
 
@@ -228,6 +229,19 @@ impl<S: AssetSource> Pass<'_, S> {
         self.depth -= 1;
 
         let (paint, placement) = match effect {
+            // A warp resamples the pixmap through its quad rather than placing
+            // it, so it finishes here instead of joining the composite below.
+            LayerEffect::Warp(quad) => {
+                let source = Rect::new(
+                    area.left() as f32,
+                    area.top() as f32,
+                    area.width() as f32,
+                    area.height() as f32,
+                );
+                let onto = in_device(quad, transform);
+                warp::draw(target, offscreen.as_ref(), source, onto, self.clips.last());
+                return;
+            }
             LayerEffect::Blur { sigma } => {
                 let whole = IntRect::from_xywh(0, 0, offscreen.width(), offscreen.height())
                     .expect("a pixmap is never empty");
@@ -284,24 +298,17 @@ impl<S: AssetSource> Pass<'_, S> {
             return;
         };
 
-        for cell in cells {
-            let Some(quad) = path::build(&crate::layout::ir::PathData::Quad(cell.clip)) else {
-                continue;
-            };
-            let paint = Paint {
-                shader: Pattern::new(
-                    pixmap.as_ref(),
-                    SpreadMode::Pad,
-                    tiny_skia::FilterQuality::Bilinear,
-                    opacity.clamp(0.0, 1.0),
-                    paint::to_transform(cell.transform),
-                ),
-                anti_alias: true,
-                ..Paint::default()
-            };
-            target.fill_path(&quad, &paint, FillRule::Winding, transform, self.clips.last());
-        }
+        warp::draw_cells(target, pixmap.as_ref(), cells, opacity, transform, self.clips.last());
     }
+}
+
+/// A quad stated in frame space, moved into device space by the render scale.
+fn in_device(quad: Quad, transform: Transform) -> Quad {
+    Quad(quad.0.map(|corner| {
+        let mut point = [tiny_skia::Point::from_xy(corner.x, corner.y)];
+        transform.map_points(&mut point);
+        Point { x: point[0].x, y: point[0].y }
+    }))
 }
 
 /// The device-space rectangle a group has to be rendered over.
@@ -582,6 +589,156 @@ mod tests {
         let preview = rendered_at(ops, 0.5);
 
         assert_eq!(alpha(&preview, 11, 11), 255, "a shadow must not drift in preview");
+    }
+
+    fn quad(corners: [(f32, f32); 4]) -> crate::layout::ir::Quad {
+        crate::layout::ir::Quad(corners.map(|(x, y)| Point { x, y }))
+    }
+
+    #[test]
+    fn a_group_whose_source_is_unbounded_still_gets_an_offscreen() {
+        // `EVERYWHERE` is what an effect answers when it cannot say which part
+        // of its group reaches the target. It has to survive the trip into
+        // `tiny-skia`, or the group it describes is dropped without a word.
+        let target = Pixmap::new(40, 40).expect("a target");
+        let ops = vec![fill(Rect::new(0.0, 0.0, 40.0, 40.0), WHITE)];
+        let effect = LayerEffect::Warp(quad([(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]));
+
+        let area = group_area(&ops, effect, &target, Transform::identity());
+
+        assert_eq!(area.map(|area| (area.width(), area.height())), Some((40, 40)));
+    }
+
+    #[test]
+    fn a_warped_group_lands_inside_the_quad_and_nowhere_else() {
+        // The group paints across the whole frame; the quad confines it to the
+        // top-left corner. Where the ink ends up is the quad's business.
+        let pixmap = rendered(vec![DrawOp::Layer {
+            ops: vec![fill(Rect::new(0.0, 0.0, 40.0, 40.0), WHITE)],
+            effect: LayerEffect::Warp(quad([(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)])),
+        }]);
+
+        assert_eq!(alpha(&pixmap, 10, 10), 255, "inside the quad");
+        assert_eq!(alpha(&pixmap, 30, 30), 0, "outside it");
+    }
+
+    #[test]
+    fn a_warped_group_fills_its_quad_without_seams_between_cells() {
+        // One flat colour through the subdivision. Every interior pixel must
+        // come out at full alpha: a gap between two antialiased cell edges
+        // would show as a lighter line, and a whole device drawn this way would
+        // be crossed by them.
+        let pixmap = rendered(vec![DrawOp::Layer {
+            ops: vec![fill(Rect::new(0.0, 0.0, 40.0, 40.0), WHITE)],
+            effect: LayerEffect::Warp(quad([(2.0, 2.0), (38.0, 6.0), (38.0, 34.0), (2.0, 38.0)])),
+        }]);
+
+        let faded = uneven(&pixmap, 255);
+
+        assert!(
+            faded.is_empty(),
+            "{} interior pixels are not solid; first few: {:?}",
+            faded.len(),
+            &faded[..faded.len().min(5)]
+        );
+    }
+
+    #[test]
+    fn a_translucent_warped_group_is_composited_once_not_twice() {
+        // Cells overlap so that no background shows between them. Laid straight
+        // onto the target, those bands would be painted twice — a half-opaque
+        // group arriving at three-quarters along every join, which is the seam
+        // again in the other direction.
+        let half = Rgba { r: 255, g: 255, b: 255, a: 128 };
+        let pixmap = rendered(vec![DrawOp::Layer {
+            ops: vec![fill(Rect::new(0.0, 0.0, 40.0, 40.0), half)],
+            effect: LayerEffect::Warp(quad([(2.0, 2.0), (38.0, 6.0), (38.0, 34.0), (2.0, 38.0)])),
+        }]);
+
+        let doubled = uneven(&pixmap, 128);
+
+        assert!(
+            doubled.is_empty(),
+            "{} interior pixels differ from the group's own alpha; first few: {:?}",
+            doubled.len(),
+            &doubled[..doubled.len().min(5)]
+        );
+    }
+
+    #[test]
+    fn a_warped_group_is_confined_by_the_clip_around_it() {
+        // The device's screenshot is drawn inside a clip, so a warped group has
+        // to honour one that is already in force.
+        let pixmap = rendered(vec![
+            DrawOp::PushClip { path: PathData::Rect(Rect::new(0.0, 0.0, 20.0, 40.0)), antialias: true },
+            DrawOp::Layer {
+                ops: vec![fill(Rect::new(0.0, 0.0, 40.0, 40.0), WHITE)],
+                effect: LayerEffect::Warp(quad([(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)])),
+            },
+            DrawOp::PopClip,
+        ]);
+
+        assert_eq!(alpha(&pixmap, 10, 20), 255, "inside the clip");
+        assert_eq!(alpha(&pixmap, 30, 20), 0, "the clip still holds across a warp");
+    }
+
+    /// Interior pixels of the seam fixtures whose alpha is not `expected`.
+    ///
+    /// The sample window sits well inside the quads those tests use, so every
+    /// pixel in it is covered by the group and none is on its antialiased edge.
+    fn uneven(pixmap: &Pixmap, expected: u8) -> Vec<(u32, u32)> {
+        (10..30)
+            .flat_map(|y| (10..30).map(move |x| (x, y)))
+            .filter(|&(x, y)| alpha(pixmap, x, y).abs_diff(expected) > 1)
+            .collect()
+    }
+
+    #[test]
+    fn a_warped_group_is_resampled_projectively_not_stretched_evenly() {
+        // A trapezoid: the right edge is half the height of the left. A band
+        // painted down the middle of the group must arrive narrower on the
+        // short side than on the tall one — that difference *is* perspective.
+        let pixmap = rendered(vec![DrawOp::Layer {
+            ops: vec![fill(Rect::new(0.0, 16.0, 40.0, 8.0), WHITE)],
+            effect: LayerEffect::Warp(quad([(0.0, 0.0), (39.0, 10.0), (39.0, 30.0), (0.0, 40.0)])),
+        }]);
+
+        let band_height = |x: u32| (0..40).filter(|&y| alpha(&pixmap, x, y) > 128).count();
+
+        assert!(
+            band_height(1) > band_height(37),
+            "the far edge must compress: {} vs {}",
+            band_height(1),
+            band_height(37)
+        );
+    }
+
+    #[test]
+    fn a_warp_that_lands_outside_the_frame_draws_nothing() {
+        let pixmap = rendered(vec![DrawOp::Layer {
+            ops: vec![fill(Rect::new(0.0, 0.0, 40.0, 40.0), WHITE)],
+            effect: LayerEffect::Warp(quad([
+                (100.0, 100.0),
+                (140.0, 100.0),
+                (140.0, 140.0),
+                (100.0, 140.0),
+            ])),
+        }]);
+
+        assert_eq!(alpha(&pixmap, 20, 20), 0, "an offscreen quad costs no ink");
+    }
+
+    #[test]
+    fn a_warp_follows_the_render_scale() {
+        let ops = vec![DrawOp::Layer {
+            ops: vec![fill(Rect::new(0.0, 0.0, 40.0, 40.0), WHITE)],
+            effect: LayerEffect::Warp(quad([(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)])),
+        }];
+
+        let preview = rendered_at(ops, 0.5);
+
+        assert_eq!(alpha(&preview, 4, 4), 255, "the quad halves with everything else");
+        assert_eq!(alpha(&preview, 15, 15), 0, "and does not keep its full-size reach");
     }
 
     #[test]

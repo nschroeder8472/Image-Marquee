@@ -5,21 +5,22 @@
 //! recolourable frames and no 400 MB asset library. The optional `bezelImage`
 //! escape hatch is honoured for anyone who wants photoreal hardware instead.
 //!
-//! **Flat only.** §12 places the 3D pose, the thickness extrusion and the
-//! contact-shadow projection in Phase 4. A document that asks for a pose here
-//! renders flat and says so — `DrawOp::Mesh` exists in the IR precisely so that
-//! phase changes this file and no contract.
+//! The slab is composed flat and then *turned*: §5.3's pose is a pass over the
+//! ops this file already emits, never a second way of building them. A pose of
+//! zero produces the same `Vec<DrawOp>` it always did, which is what makes "no
+//! regression on flat devices" an equality rather than a picture to squint at.
 
 use marquee_scene::{
-    Bezel, Button, Cutout, CutoutKind, DeviceElement, DeviceSide, DeviceSpec, Diagnostic,
-    DiagnosticCode, Dimension, JsonPointer, Point, Pose, Rect, Rgba,
+    Bezel, Button, Cutout, CutoutKind, DeviceElement, DeviceSide, DeviceSpec, Dimension,
+    JsonPointer, Point, Pose, PoseAngles, Rect, Rgba, ShadowSpec,
 };
 
 use crate::assets::AssetMeta;
 use crate::layout::geometry::{CENTRED, anchored, fitted, point_in};
 use crate::layout::ir::{
-    Affine, BlendMode, ColorStop, DrawOp, ImageAdjust, Paint, PathData, Quad,
+    Affine, BlendMode, ColorStop, DrawOp, ImageAdjust, LayerEffect, Paint, PathData, Quad,
 };
+use crate::layout::project::Projection;
 use crate::layout::{Pass, placeholder, shadow};
 use crate::ports::AssetSource;
 
@@ -41,27 +42,37 @@ pub(crate) fn emit<S: AssetSource>(
     slot: Rect,
     at: &JsonPointer,
 ) -> Vec<DrawOp> {
-    report_unsupported_pose(pass, element, at);
-
     let placement = place(element, spec, slot);
+    let pose = concrete_pose(element);
+    let projection = pose.and_then(|angles| Projection::new(angles, placement.natural, placement.body));
+    let thickness = length(element.thickness, spec.thickness, spec.screen.w as f32);
+
+    let flat = match element.bezel_image.as_ref() {
+        Some(bezel) => photoreal(pass, element, bezel, &placement, at),
+        None => procedural(pass, element, spec, &placement, at),
+    };
+
     let mut ops = Vec::new();
-
     if let Some(shadow_spec) = shadow::concrete(element.shadow.as_ref()) {
-        let silhouette = vec![DrawOp::FillPath {
-            path: placement.body_path(),
-            paint: Paint::Solid(shadow::colour(&shadow_spec)),
-            blend: BlendMode::Normal,
-        }];
-        ops.extend(shadow::cast(&shadow_spec, silhouette));
+        ops.extend(cast_shadow(&shadow_spec, &placement, projection.as_ref()));
     }
+    ops.extend(match projection.as_ref() {
+        Some(projection) => posed(flat, projection, thickness, bezel_colour(element, spec)),
+        None => rolled(flat, pose, placement.body),
+    });
 
-    match element.bezel_image.as_ref() {
-        Some(bezel) => ops.extend(photoreal(pass, element, bezel, &placement, at)),
-        None => ops.extend(procedural(pass, element, spec, &placement, at)),
-    }
-
-    pass.bounds.insert(at.clone(), placement.body);
+    pass.bounds.insert(at.clone(), outline(&placement, projection.as_ref(), pose, thickness));
     ops
+}
+
+/// The pose as angles, or `None` when there is nothing out of the ordinary to
+/// do. Resolution has already expanded every preset, so a preset surviving
+/// here is a document that was never resolved — not this file's problem.
+fn concrete_pose(element: &DeviceElement) -> Option<PoseAngles> {
+    match element.pose.as_ref()? {
+        Pose::Concrete(angles) => Some(*angles),
+        Pose::Preset(_) => None,
+    }
 }
 
 /// Where and how big the device is, once fitting, scale and anchoring have been
@@ -70,6 +81,10 @@ pub(crate) fn emit<S: AssetSource>(
 struct Placement {
     body: Rect,
     screen: Rect,
+    /// The body's size in the catalog's own pixels, before the fit. The pose is
+    /// computed in this space so that one set of angles reads the same at every
+    /// device class and every `scale`.
+    natural: (f32, f32),
     factor: f32,
     corner_radius: f32,
     screen_radius: f32,
@@ -110,12 +125,26 @@ fn place(element: &DeviceElement, spec: &DeviceSpec, slot: Rect) -> Placement {
     Placement {
         body,
         screen: body.inflated(-inset),
+        natural,
         factor,
         corner_radius,
         // The screen's corners follow the body's, minus the bezel — a constant
         // radius would leave a crescent of bezel at each corner.
         screen_radius: (corner_radius - inset).max(0.0),
     }
+}
+
+/// The frame's colour, which the extruded edges are shaded from. A token has no
+/// meaning this far down — resolution has already replaced the ones it knows.
+fn bezel_colour(element: &DeviceElement, spec: &DeviceSpec) -> Rgba {
+    element
+        .bezel_color
+        .as_ref()
+        .and_then(|color| match color {
+            marquee_scene::ColorRef::Literal(rgba) => Some(*rgba),
+            marquee_scene::ColorRef::Token(_) => None,
+        })
+        .unwrap_or(spec.bezel.color)
 }
 
 fn length(stated: Option<Dimension>, fallback: f32, reference: f32) -> f32 {
@@ -131,14 +160,7 @@ fn procedural<S: AssetSource>(
     placement: &Placement,
     at: &JsonPointer,
 ) -> Vec<DrawOp> {
-    let bezel_colour = element
-        .bezel_color
-        .as_ref()
-        .and_then(|color| match color {
-            marquee_scene::ColorRef::Literal(rgba) => Some(*rgba),
-            marquee_scene::ColorRef::Token(_) => None,
-        })
-        .unwrap_or(spec.bezel.color);
+    let bezel_colour = bezel_colour(element, spec);
 
     let mut ops = buttons(&spec.buttons, placement, &spec.bezel, bezel_colour);
     ops.push(DrawOp::FillPath {
@@ -342,29 +364,121 @@ fn glare_op(screen: Rect, opacity: f32, degrees: f32) -> DrawOp {
     }
 }
 
-fn report_unsupported_pose<S: AssetSource>(
-    pass: &mut Pass<'_, S>,
-    element: &DeviceElement,
-    at: &JsonPointer,
-) {
-    let tilted = match element.pose {
-        Some(Pose::Concrete(angles)) => {
-            angles.rotate_x.0 != 0.0 || angles.rotate_y.0 != 0.0 || angles.rotate_z.0 != 0.0
-        }
-        // Resolution has already expanded every preset, so a preset surviving
-        // here is a document that was never resolved — not this file's problem.
-        Some(Pose::Preset(_)) | None => false,
+// ------------------------------------------------------------------ depth --
+
+/// The flat composition, turned: its extruded edges behind it, and the art
+/// itself mapped onto the projected face.
+///
+/// What the warp maps is the rectangle the art *covers*, not the body — buttons
+/// sit outside the body, and stretching them back into it would be a different
+/// device.
+fn posed(
+    flat: Vec<DrawOp>,
+    projection: &Projection,
+    thickness: f32,
+    bezel: Rgba,
+) -> Vec<DrawOp> {
+    let Some(ink) = flat.iter().filter_map(DrawOp::bounds).reduce(Rect::union) else {
+        return flat;
     };
 
-    if tilted {
-        pass.report(
-            Diagnostic::warning(
-                at.child("pose"),
-                DiagnosticCode::UnsupportedFeature { feature: "3D pose".into() },
-                "this build draws devices flat; the pose is recorded but not applied",
-            )
-            .with_hint("3D pose arrives in Phase 4 (§12)"),
-        );
+    let mut ops = extrusion(projection, thickness, bezel);
+    ops.push(DrawOp::Layer { ops: flat, effect: LayerEffect::Warp(projection.quad_of(ink)) });
+    ops
+}
+
+/// A pose that is only a roll needs no projection — rotation in the plane is
+/// affine, and `text.rs` already turns captions this way.
+fn rolled(flat: Vec<DrawOp>, pose: Option<PoseAngles>, body: Rect) -> Vec<DrawOp> {
+    match roll(pose) {
+        Some(degrees) => vec![DrawOp::Layer {
+            ops: flat,
+            effect: LayerEffect::Transform(Affine::rotate_about(degrees, body.center())),
+        }],
+        None => flat,
+    }
+}
+
+fn roll(pose: Option<PoseAngles>) -> Option<f32> {
+    pose.map(|angles| angles.rotate_z.0).filter(|degrees| *degrees != 0.0)
+}
+
+/// §5.3 step 4: the side faces the turn has brought into view, painted from far
+/// to near so the slab occludes its own far edge.
+fn extrusion(projection: &Projection, thickness: f32, bezel: Rgba) -> Vec<DrawOp> {
+    projection
+        .side_faces(thickness)
+        .into_iter()
+        .map(|face| DrawOp::FillPath {
+            path: PathData::Quad(face.quad),
+            paint: Paint::Solid(shade(bezel, face.side)),
+            blend: BlendMode::Normal,
+        })
+        .collect()
+}
+
+/// How much of its colour each edge keeps.
+///
+/// Not a lighting model: the schema names no light direction, and inventing one
+/// here would be a schema decision made in the wrong place. These are the
+/// conventional cues — the top edge catches light, the bottom sits in shadow,
+/// the sides fall between.
+fn shade(base: Rgba, side: DeviceSide) -> Rgba {
+    let keep = match side {
+        DeviceSide::Top => 0.85,
+        DeviceSide::Left | DeviceSide::Right => 0.70,
+        DeviceSide::Bottom => 0.55,
+    };
+    let dim = |channel: u8| (channel as f32 * keep).round() as u8;
+
+    Rgba { r: dim(base.r), g: dim(base.g), b: dim(base.b), a: base.a }
+}
+
+/// §5.3 step 5 when the device is posed, and the ordinary silhouette otherwise.
+///
+/// A flat device has no ground plane to project onto — `elevation` describes a
+/// height above a surface the picture does not show — so it keeps casting the
+/// shadow of its own outline.
+fn cast_shadow(
+    spec: &ShadowSpec,
+    placement: &Placement,
+    projection: Option<&Projection>,
+) -> Vec<DrawOp> {
+    let silhouette = |path| {
+        vec![DrawOp::FillPath {
+            path,
+            paint: Paint::Solid(shadow::colour(spec)),
+            blend: BlendMode::Normal,
+        }]
+    };
+
+    match projection {
+        // Lifted off a surface: the shadow is of the patch the slab stands on.
+        Some(projection) if spec.elevation > 0.0 => {
+            shadow::contact(spec, projection.footprint())
+        }
+        // Turned but not lifted: still the device's own outline, but the
+        // outline it has *now*. Casting the untilted body here put a square-on
+        // shadow behind a turned device — including on §7's own example, which
+        // poses two frames and gives all three a soft shadow.
+        Some(projection) => shadow::cast(spec, silhouette(PathData::Quad(projection.face()))),
+        None => shadow::cast(spec, silhouette(placement.body_path())),
+    }
+}
+
+/// What the editor hit-tests and hangs handles from (Flow Y).
+fn outline(
+    placement: &Placement,
+    projection: Option<&Projection>,
+    pose: Option<PoseAngles>,
+    thickness: f32,
+) -> Rect {
+    match (projection, roll(pose)) {
+        (Some(projection), _) => projection.bounds(thickness),
+        (None, Some(degrees)) => {
+            Affine::rotate_about(degrees, placement.body.center()).map_rect(placement.body)
+        }
+        (None, None) => placement.body,
     }
 }
 
@@ -555,20 +669,24 @@ mod tests {
         assert!(matches!(ops[0], DrawOp::Layer { .. }));
     }
 
+    const TILTED: &str = r#"{"pose":{"rotateY":-22,"rotateX":6,"rotateZ":0,"focal":2000}}"#;
+
+    fn warped(ops: &[DrawOp]) -> Option<&DrawOp> {
+        ops.iter().find(|op| matches!(op, DrawOp::Layer { effect: LayerEffect::Warp(_), .. }))
+    }
+
     #[test]
-    fn a_tilted_pose_renders_flat_and_says_so() {
+    fn a_flat_pose_draws_exactly_what_a_device_without_one_draws() {
+        // The pose is a pass over the flat composition, so switching it off has
+        // to leave that composition untouched — asserted on the ops rather than
+        // on pixels, which is what the IR is for.
         let assets = no_assets();
-        let mut pass = a_pass(&assets);
-        let tilted = r#"{"pose":{"rotateY":-22,"rotateX":6,"rotateZ":0,"focal":2000}}"#;
+        let flat = r#"{"pose":{"rotateY":0,"rotateX":0,"rotateZ":0,"focal":2000}}"#;
 
-        emit(&mut pass, &element(tilted), &a_device(), SLOT, &at());
+        let posed = emit(&mut a_pass(&assets), &element(flat), &a_device(), SLOT, &at());
+        let plain = emit(&mut a_pass(&assets), &element("{}"), &a_device(), SLOT, &at());
 
-        assert!(
-            pass.diagnostics
-                .iter()
-                .any(|d| matches!(&d.code, DiagnosticCode::UnsupportedFeature { feature } if feature == "3D pose")),
-            "output that differs from the document must be reported, not silent"
-        );
+        assert_eq!(posed, plain);
     }
 
     #[test]
@@ -580,6 +698,178 @@ mod tests {
         emit(&mut pass, &element(flat), &a_device(), SLOT, &at());
 
         assert!(pass.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn a_tilted_pose_is_drawn_rather_than_reported() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        let ops = emit(&mut pass, &element(TILTED), &a_device(), SLOT, &at());
+
+        assert!(warped(&ops).is_some(), "the composition is mapped onto the projected face");
+        assert!(pass.diagnostics.is_empty(), "nothing is left unimplemented to report");
+    }
+
+    #[test]
+    fn the_warped_face_carries_the_whole_flat_composition() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        let ops = emit(&mut pass, &element(TILTED), &a_device(), SLOT, &at());
+
+        let Some(DrawOp::Layer { ops: inside, .. }) = warped(&ops) else {
+            panic!("a posed device warps one group");
+        };
+        let plain = emit(&mut a_pass(&assets), &element("{}"), &a_device(), SLOT, &at());
+        assert_eq!(inside, &plain, "the group is the flat device, unchanged");
+    }
+
+    #[test]
+    fn a_roll_alone_turns_the_device_without_projecting_it() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let rolled = r#"{"pose":{"rotateY":0,"rotateX":0,"rotateZ":8,"focal":2000}}"#;
+
+        let ops = emit(&mut pass, &element(rolled), &a_device(), SLOT, &at());
+
+        assert!(warped(&ops).is_none(), "rotation in the plane is affine");
+        assert!(matches!(
+            ops.last(),
+            Some(DrawOp::Layer { effect: LayerEffect::Transform(_), .. })
+        ));
+    }
+
+    #[test]
+    fn a_turned_device_shows_an_extruded_edge_before_its_face() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let thick = r#"{"pose":{"rotateY":-22,"rotateX":6,"rotateZ":0,"focal":2000},"thickness":60}"#;
+
+        let ops = emit(&mut pass, &element(thick), &a_device(), SLOT, &at());
+
+        let edge = ops.iter().position(|op| {
+            matches!(op, DrawOp::FillPath { path: PathData::Quad(_), .. })
+        });
+        let face = ops.iter().position(|op| matches!(op, DrawOp::Layer { effect: LayerEffect::Warp(_), .. }));
+        assert!(edge.is_some() && edge < face, "the slab must occlude its own far edge");
+    }
+
+    #[test]
+    fn an_extruded_edge_is_darker_than_the_frame_it_belongs_to() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let spec = a_device();
+        let thick = r#"{"pose":{"rotateY":-30,"rotateX":0,"rotateZ":0,"focal":2000},"thickness":60}"#;
+
+        let ops = emit(&mut pass, &element(thick), &spec, SLOT, &at());
+
+        let Some(DrawOp::FillPath { paint: Paint::Solid(edge), .. }) = ops
+            .iter()
+            .find(|op| matches!(op, DrawOp::FillPath { path: PathData::Quad(_), .. }))
+        else {
+            panic!("a turned slab shows an edge");
+        };
+        assert!(edge.r < spec.bezel.color.r, "the edge sits in shade");
+    }
+
+    #[test]
+    fn a_device_with_no_thickness_shows_no_edge() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let flat_slab =
+            r#"{"pose":{"rotateY":-30,"rotateX":0,"rotateZ":0,"focal":2000},"thickness":0}"#;
+
+        let ops = emit(&mut pass, &element(flat_slab), &a_device(), SLOT, &at());
+
+        assert!(!ops.iter().any(|op| matches!(op, DrawOp::FillPath { path: PathData::Quad(_), .. })));
+    }
+
+    #[test]
+    fn a_posed_device_reports_bounds_that_cover_its_projected_face() {
+        // Buttons are outside these bounds, exactly as they are for a flat
+        // device — what is published is the body as drawn, not every pixel the
+        // element paints.
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        let ops = emit(&mut pass, &element(TILTED), &a_device(), SLOT, &at());
+
+        let Some(DrawOp::Layer { effect: LayerEffect::Warp(face), .. }) = warped(&ops) else {
+            panic!("a posed device warps one group");
+        };
+        let bounds = pass.bounds[&at()];
+        let corners = face.bounds();
+        assert!(
+            bounds.x <= corners.x + 0.01 && bounds.right() >= corners.right() - 0.01,
+            "horizontally: hit-testing {bounds:?} against a device at {corners:?}"
+        );
+        assert!(
+            bounds.y <= corners.y + 0.01 && bounds.bottom() >= corners.bottom() - 0.01,
+            "vertically: hit-testing {bounds:?} against a device at {corners:?}"
+        );
+    }
+
+    /// The shape a cast shadow is the silhouette of, dug out of the nest of
+    /// offset/blur/opacity layers `shadow::cast` wraps it in.
+    fn shadow_silhouette(op: &DrawOp) -> &PathData {
+        let mut current = op;
+        loop {
+            match current {
+                DrawOp::Layer { ops, .. } => {
+                    current = ops.first().expect("a cast shadow is never empty");
+                }
+                DrawOp::FillPath { path, .. } => return path,
+                other => panic!("a shadow is layers around one fill, not {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_contact_shadow_is_cast_from_the_footprint_the_pose_gives_it() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let contact = r#"{"pose":{"rotateY":-25,"rotateX":10,"rotateZ":0,"focal":2000},"shadow":"contact","thickness":60}"#;
+
+        let ops = emit(&mut pass, &element(contact), &a_device(), SLOT, &at());
+
+        let PathData::Quad(patch) = shadow_silhouette(&ops[0]) else {
+            panic!("a contact shadow is cast from a projected patch");
+        };
+        let face = pass.bounds[&at()];
+        assert!(
+            patch.bounds().center().y > face.center().y,
+            "the patch belongs under the device, not across it"
+        );
+    }
+
+    #[test]
+    fn a_turned_device_casts_the_shadow_of_the_outline_it_has_now() {
+        // Regression: an ordinary shadow on a posed device used to be cast from
+        // the *untilted* body, putting a square-on shadow behind a turned
+        // device — the combination §7's own example uses.
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let json = r#"{"pose":{"rotateY":-25,"rotateX":6,"rotateZ":0,"focal":2000},"shadow":"soft"}"#;
+
+        let ops = emit(&mut pass, &element(json), &a_device(), SLOT, &at());
+
+        assert!(
+            matches!(shadow_silhouette(&ops[0]), PathData::Quad(_)),
+            "a turned device's shadow follows its projected face"
+        );
+    }
+
+    #[test]
+    fn a_flat_device_keeps_casting_the_shadow_of_its_own_outline() {
+        // `elevation` describes a height above a surface a flat picture does
+        // not show, so there is no ground plane to project onto.
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        let ops = emit(&mut pass, &element(r#"{"shadow":"contact"}"#), &a_device(), SLOT, &at());
+
+        assert!(matches!(shadow_silhouette(&ops[0]), PathData::RoundedRect { .. }));
     }
 
     #[test]
