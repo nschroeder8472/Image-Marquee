@@ -11,7 +11,7 @@
 
 use marquee_scene::{ColorRef, Point, Rgba, Shadow, ShadowPreset, ShadowSpec};
 
-use crate::layout::ir::{DrawOp, LayerEffect};
+use crate::layout::ir::{BlendMode, DrawOp, LayerEffect, Paint, PathData, Quad};
 
 /// Expands the semantic form. `None` means "draw no shadow", which is what
 /// `"none"` and an absent field both mean.
@@ -59,6 +59,32 @@ pub(crate) fn cast(spec: &ShadowSpec, silhouette: Vec<DrawOp>) -> Vec<DrawOp> {
     }
 
     vec![DrawOp::Layer { ops, effect: LayerEffect::Opacity(spec.opacity.clamp(0.0, 1.0)) }]
+}
+
+/// §5.3 step 5: the shadow a posed device casts onto the surface it stands on,
+/// from `footprint` — the patch where the slab meets that surface.
+///
+/// `elevation` is the only field that drives it, and it drives three things
+/// together: a device held further from the surface throws a shadow that is
+/// softer, weaker and further away. Driving the blur alone, which is all §5.3's
+/// wording asks for, reads as a smudge under the device rather than as a lift.
+pub(crate) fn contact(spec: &ShadowSpec, footprint: Quad) -> Vec<DrawOp> {
+    let lift = 1.0 + spec.elevation.max(0.0);
+    let lifted = ShadowSpec {
+        offset: Point { x: spec.offset.x * lift, y: spec.offset.y * lift },
+        blur: spec.blur * lift,
+        opacity: spec.opacity / lift,
+        ..spec.clone()
+    };
+
+    cast(
+        &lifted,
+        vec![DrawOp::FillPath {
+            path: PathData::Quad(footprint),
+            paint: Paint::Solid(colour(spec)),
+            blend: BlendMode::Normal,
+        }],
+    )
 }
 
 /// The colour a shadow silhouette is painted in.

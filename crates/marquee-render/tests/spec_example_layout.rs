@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use marquee_render::layout::{self, LaidOutSheet};
 use marquee_render::ports::AssetSource;
-use marquee_render::{AssetCache, FontSet};
+use marquee_render::{AssetCache, DrawOp, FontSet, LayerEffect, PathData};
 use marquee_scene::{
     AssetRef, DeviceCatalog, DeviceId, DiagnosticCode, JsonPointer, LocaleId, Outcome, Resolver,
     Scene, StringTable,
@@ -39,7 +39,19 @@ fn fonts() -> FontSet {
 }
 
 fn laid_out() -> (LaidOutSheet, Vec<marquee_scene::Diagnostic>) {
-    let scene: Scene = serde_json::from_str(SPEC_EXAMPLE).expect("the spec example parses");
+    laid_out_with(|_| {})
+}
+
+/// The example with one field changed — for the handful of behaviours §7's own
+/// document does not happen to ask for.
+fn laid_out_with(
+    amend: impl FnOnce(&mut serde_json::Value),
+) -> (LaidOutSheet, Vec<marquee_scene::Diagnostic>) {
+    let mut document: serde_json::Value =
+        serde_json::from_str(SPEC_EXAMPLE).expect("the spec example parses");
+    amend(&mut document);
+
+    let scene: Scene = serde_json::from_value(document).expect("the amended example is a scene");
     let catalog = DeviceCatalog::bundled();
     let resolved = Resolver::new(&catalog)
         .resolve(
@@ -145,6 +157,96 @@ fn the_shared_mesh_background_reaches_every_frame() {
     for index in 0..3 {
         assert!(!sheet.draw_list.frame_view(index).ops.is_empty(), "frame {index} draws nothing");
     }
+}
+
+/// Frames 0 and 1 of §7's example ask for `iso-left` and `tilt-right`; frame 2
+/// inherits `flat` from `defaults`. Until Phase 4 all three drew flat, and two
+/// of them said so in a diagnostic.
+#[test]
+fn the_examples_posed_frames_are_turned_and_its_flat_one_is_not() {
+    let (sheet, diagnostics) = laid_out();
+
+    let warped = |index: usize| {
+        sheet
+            .draw_list
+            .frame_view(index)
+            .ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Layer { effect: LayerEffect::Warp(_), .. }))
+    };
+
+    assert!(warped(0), "`iso-left` turns the device");
+    assert!(warped(1), "`tilt-right` turns the device");
+    assert!(!warped(2), "the frame inheriting `flat` needs no projection");
+    assert!(
+        !diagnostics.iter().any(|diagnostic| matches!(
+            &diagnostic.code,
+            DiagnosticCode::UnsupportedFeature { feature } if feature == "3D pose"
+        )),
+        "nothing about the pose is left unimplemented"
+    );
+}
+
+/// The pose is a pass over the flat composition, so a turned device draws
+/// exactly what the same device draws flat — asserted by switching the pose off
+/// and comparing the group against the ops that replace it.
+#[test]
+fn a_turned_frame_carries_the_same_art_the_same_device_draws_flat() {
+    let (sheet, _) = laid_out();
+    let (flattened, _) = laid_out_with(|scene| {
+        scene["frames"][0]["device"]["pose"] = serde_json::json!("flat");
+    });
+
+    let turned = sheet.draw_list.frame_view(0).ops;
+    let Some(DrawOp::Layer { ops: inside, .. }) =
+        turned.iter().find(|op| matches!(op, DrawOp::Layer { effect: LayerEffect::Warp(_), .. }))
+    else {
+        panic!("frame 0 is posed `iso-left`");
+    };
+
+    // The device's own ops, in the frame that no longer poses it: everything
+    // between its shadow and the caption, which is what the warp wraps.
+    let flat = flattened.draw_list.frame_view(0).ops;
+    for op in inside.iter() {
+        assert!(
+            flat.contains(op),
+            "the turned slab draws something the flat one does not: {op:?}"
+        );
+    }
+    assert!(
+        inside.iter().any(|op| matches!(op, DrawOp::PushClip { .. })),
+        "including the screen's clip"
+    );
+}
+
+/// §7's example gives every device a `soft` shadow, so the contact path — the
+/// one whose design was revised late — is never exercised by it. This asks the
+/// example for one.
+#[test]
+fn a_contact_shadow_on_a_posed_frame_is_cast_from_a_projected_patch() {
+    let (sheet, _) = laid_out_with(|scene| {
+        scene["frames"][0]["device"]["shadow"] = serde_json::json!("contact");
+    });
+
+    let ops = sheet.draw_list.frame_view(0).ops;
+    let shadow = ops
+        .iter()
+        .find(|op| matches!(op, DrawOp::Layer { effect: LayerEffect::Opacity(_), .. }))
+        .expect("a cast shadow is an opacity layer");
+
+    let mut current = shadow;
+    let path = loop {
+        match current {
+            DrawOp::Layer { ops, .. } => current = ops.first().expect("a shadow is never empty"),
+            DrawOp::FillPath { path, .. } => break path,
+            other => panic!("a shadow is layers around one fill, not {other:?}"),
+        }
+    };
+
+    assert!(
+        matches!(path, PathData::Quad(_)),
+        "a posed device's shadow follows the pose, not its untilted outline: {path:?}"
+    );
 }
 
 #[test]

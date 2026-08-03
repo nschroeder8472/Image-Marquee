@@ -1,5 +1,22 @@
 # Review Log
 
+## 2026-08-02 — Phase 4 layers 3 and 4: the device, its shadow, and the end-to-end pass
+- **Scope**: `layout/device.rs`, `layout/shadow.rs`, `layout/project.rs`, `tests/golden.rs` + the golden PNG, `tests/spec_example_layout.rs`; application layer and tests
+- **Atoms**: clean-code, architecture, test-quality
+- **Result**: 1 critical, 1 warning, 8 suggestion across two passes — plus one finding of mine that was a false positive on re-checking
+- **Key findings**: a posed device with an ordinary shadow was cast from the *untilted* body — §7's own example is exactly that combination, and it was proven before being called a defect; the golden exercised the warp with opaque art only, so reverting the cell blend to source-over would have re-blessed clean (verified: with translucent stripes the golden now fails on that revert and passes when restored); four tests asserted less than their names claimed, one via a Debug-string `contains`
+- **Strengths**: `a_flat_pose_draws_exactly_what_a_device_without_one_draws` asserts op-list *equality*, so "the pose is a pass over the flat composition" is structural rather than hoped for — and the same shape of test now covers the turned frame against the same device flattened
+- **Resolution**: all fixed same session; suite 542 → 597 green, `marquee-render` clippy clean, wasm checks, golden re-blessed twice with the image inspected each time
+
+## 2026-08-02 — Phase 4 layer 1: the `Warp` IR variant and its executor
+- **Scope**: 3 files — `layout/ir.rs`, `raster/mod.rs`, new `raster/warp.rs`; application (IR) and infrastructure, tests included
+- **Atoms**: clean-code, architecture, test-quality (no domain code; no trust boundary in the delta)
+- **Result**: 0 critical, 1 warning, 5 suggestion — plus 3 defects found *during* implementation, all pre-existing
+- **Key findings**: overlapping cells composite translucent content twice, measured at 128 → 192 alpha along every join, so the seam fix had recreated the seam in the opposite direction — cells now replace on a surface of their own, with the quad's outline carrying the antialiasing; `raster/mod.rs` dispatched `LayerEffect` twice, forcing an `unreachable!` inside a renderer that must degrade rather than panic; a warped group inside a `PushClip` had no test though the clip was threaded through
+- **Pre-existing, found while extending the mechanism**: `DrawOp::translated` carried a `Layer`'s effect unchanged, so a rotation kept turning about its pre-slice centre — rotated captions were displaced in every frame after the first; `EVERYWHERE` was `f32::MAX`-wide and `tiny-skia` refuses that, so any group whose source region was unbounded got no offscreen and drew nothing, silently
+- **Strengths**: the seam test was written from the requirement rather than from the code, failed on the first honest run, and is what made both the original seams and the double-compositing visible — neither is expressible without asserting pixels
+- **Resolution**: all 6 fixed same session; suite 542 → 563 green, `marquee-render` clippy clean, wasm target still checks
+
 ## 2026-08-02 — running Phase 3 in a browser
 - **Scope**: the whole editor, driven by hand against a real project (`marquee serve` + vite + a scaffolded 3-frame scene); the first time any of Phase 3 rendered a pixel under a real pointer
 - **Atoms**: clean-code, architecture (the reactive/plain-TS boundary), test-quality

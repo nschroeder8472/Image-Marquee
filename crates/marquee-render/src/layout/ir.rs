@@ -20,9 +20,24 @@ use crate::fonts::{FontId, PositionedGlyph};
 /// change an 8-bit channel.
 const BLUR_REACH: f32 = 3.0;
 
-/// Stands in for "this could be anywhere" when a transform cannot be inverted.
+/// Stands in for "this could be anywhere" when an effect cannot say where its
+/// ink comes from.
+///
+/// Wide enough to hold any sheet — the largest device class is a few thousand
+/// pixels and a sheet is ten of those — and no wider. `f32::MAX` would be the
+/// obvious choice and is the wrong one: `tiny-skia` refuses a rectangle that
+/// large, so the group whose region this describes ends up with no offscreen at
+/// all and silently draws nothing.
 const EVERYWHERE: Rect =
-    Rect { x: f32::MIN / 2.0, y: f32::MIN / 2.0, w: f32::MAX, h: f32::MAX };
+    Rect { x: -SHEET_LIMIT_PX, y: -SHEET_LIMIT_PX, w: SHEET_LIMIT_PX * 2.0, h: SHEET_LIMIT_PX * 2.0 };
+
+/// Past any coordinate a sheet can hold, and far short of what `f32` or
+/// `tiny-skia` stop accepting.
+const SHEET_LIMIT_PX: f32 = 1.0e9;
+
+/// Its opposite: nothing reaches. An empty rectangle intersects nothing, since
+/// touching edges do not count as an intersection.
+const NOWHERE: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawList {
@@ -174,7 +189,7 @@ impl DrawOp {
             },
             Self::Layer { ops, effect } => Self::Layer {
                 ops: ops.iter().map(|op| op.translated(dx, dy)).collect(),
-                effect: *effect,
+                effect: effect.translated(dx, dy),
             },
             Self::PushClip { path, antialias } => {
                 Self::PushClip { path: path.translated(dx, dy), antialias: *antialias }
@@ -193,6 +208,13 @@ pub enum LayerEffect {
     /// because a translation is the common case and reads clearer than a matrix
     /// in a test failure.
     Transform(Affine),
+    /// §5.3's homography: render the group, then map the rectangle it covers
+    /// onto this quad. Projective, so it cannot be an `Affine`.
+    ///
+    /// The quad travels rather than the cells it will be cut into. Subdivision
+    /// is `raster/`'s, for the same reason curve flattening is — it is the stage
+    /// that knows the render scale, and this one is deliberately blind to it.
+    Warp(Quad),
 }
 
 impl LayerEffect {
@@ -204,6 +226,24 @@ impl LayerEffect {
             Self::Opacity(_) => inner,
             Self::Offset(by) => inner.translated(by.x, by.y),
             Self::Transform(affine) => affine.map_rect(inner),
+            // Whatever the group paints lands inside the quad, and nowhere else.
+            Self::Warp(quad) => quad.bounds(),
+        }
+    }
+
+    /// The effect, seen from a space that has itself been translated.
+    ///
+    /// `Blur` and `Opacity` do not depend on where the group is, and `Offset` is
+    /// a delta rather than a place — those three move with their ops and need no
+    /// adjustment. The other two name a *position* in the parent's space: the
+    /// point a rotation turns about, and the quad a warp targets. Moving the ops
+    /// without moving those leaves the effect pointing at where the group used
+    /// to be, which is what slicing does to every frame after the first.
+    fn translated(self, dx: f32, dy: f32) -> Self {
+        match self {
+            Self::Transform(affine) => Self::Transform(affine.rebased(dx, dy)),
+            Self::Warp(quad) => Self::Warp(quad.translated(dx, dy)),
+            Self::Blur { .. } | Self::Opacity(_) | Self::Offset(_) => self,
         }
     }
 
@@ -223,6 +263,14 @@ impl LayerEffect {
             // cannot inspect closely. Keeping everything is the safe direction:
             // slicing may be conservative, never lossy.
             Self::Transform(affine) => affine.inverted().map_or(EVERYWHERE, |back| back.map_rect(target)),
+            // A warp answers where its ink lands with the quad, not with a map
+            // of the group's own plane — the projection that would invert is not
+            // carried here, only its result. So the honest answer is the whole
+            // group when the quad is looked at and none of it otherwise, which
+            // stays on the conservative side this function requires.
+            Self::Warp(quad) => {
+                if quad.bounds().intersects(target) { EVERYWHERE } else { NOWHERE }
+            }
         }
     }
 }
@@ -347,6 +395,20 @@ impl Affine {
     /// This transform followed by a translation.
     pub fn then_translate(self, dx: f32, dy: f32) -> Self {
         Self { e: self.e + dx, f: self.f + dy, ..self }
+    }
+
+    /// The same transform, expressed in a space that has itself moved by
+    /// `(dx, dy)` — `translate ∘ self ∘ translate⁻¹`.
+    ///
+    /// Not `then_translate`, which moves the *result*. Moving the plane a
+    /// transform acts on has to move what it acts *about* as well, or a rotation
+    /// keeps turning around the point it had before the move.
+    pub fn rebased(self, dx: f32, dy: f32) -> Self {
+        Self {
+            e: self.e + dx - (self.a * dx + self.c * dy),
+            f: self.f + dy - (self.b * dx + self.d * dy),
+            ..self
+        }
     }
 
     pub fn apply(self, point: Point) -> Point {
@@ -637,6 +699,101 @@ mod tests {
         let view = list.frame_view(2);
 
         assert_eq!(view.ops, vec![fill(Rect::new(10.0, 10.0, 40.0, 40.0))]);
+    }
+
+    #[test]
+    fn a_rotated_group_lands_where_it_was_authored_after_slicing() {
+        // A 40×40 square rotated a quarter turn about its own centre, in
+        // frame 2. Slicing must produce the same picture the sheet showed,
+        // moved into frame space — so the rotation must still be about the
+        // square's centre once that centre has moved.
+        let square = Rect::new(210.0, 10.0, 40.0, 40.0);
+        let list = list(
+            3,
+            vec![DrawOp::Layer {
+                ops: vec![fill(square)],
+                effect: LayerEffect::Transform(Affine::rotate_about(90.0, square.center())),
+            }],
+        );
+
+        let view = list.frame_view(2);
+
+        let moved = square.translated(-200.0, 0.0);
+        let [DrawOp::Layer { ops, effect: LayerEffect::Transform(sliced) }] = &view.ops[..] else {
+            panic!("the rotated group survives its own frame's slice");
+        };
+        assert_eq!(ops, &vec![fill(moved)], "the contents move into frame space");
+
+        // A quarter turn about the square's own centre takes its top-left
+        // corner to where its top-right corner was. Asserting the picture
+        // rather than the matrix: two ways of composing the same rotation
+        // differ in the last bits, and neither is more correct.
+        let turned = sliced.apply(Point { x: moved.x, y: moved.y });
+        let top_right = Point { x: moved.right(), y: moved.y };
+        assert!(
+            (turned.x - top_right.x).abs() < 0.01 && (turned.y - top_right.y).abs() < 0.01,
+            "rotation must still be about the centre the square now has: {turned:?}"
+        );
+    }
+
+    fn quad(rect: Rect) -> Quad {
+        Quad([
+            Point { x: rect.x, y: rect.y },
+            Point { x: rect.right(), y: rect.y },
+            Point { x: rect.right(), y: rect.bottom() },
+            Point { x: rect.x, y: rect.bottom() },
+        ])
+    }
+
+    #[test]
+    fn a_warped_group_can_only_put_ink_inside_its_quad() {
+        let target = Rect::new(300.0, 300.0, 40.0, 40.0);
+        let warped = DrawOp::Layer {
+            ops: vec![fill(Rect::new(0.0, 0.0, 10.0, 10.0))],
+            effect: LayerEffect::Warp(quad(target)),
+        };
+
+        assert_eq!(warped.bounds(), Some(target), "the quad is where the group ends up");
+    }
+
+    #[test]
+    fn a_warped_group_carries_its_quad_into_frame_space() {
+        let source = Rect::new(210.0, 10.0, 40.0, 40.0);
+        let onto = Rect::new(205.0, 5.0, 50.0, 50.0);
+        let list = list(
+            3,
+            vec![DrawOp::Layer {
+                ops: vec![fill(source)],
+                effect: LayerEffect::Warp(quad(onto)),
+            }],
+        );
+
+        let view = list.frame_view(2);
+
+        assert_eq!(
+            view.ops,
+            vec![DrawOp::Layer {
+                ops: vec![fill(source.translated(-200.0, 0.0))],
+                effect: LayerEffect::Warp(quad(onto.translated(-200.0, 0.0))),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_warp_landing_in_another_frame_does_not_survive_this_ones_slice() {
+        // The group's own ops sit in frame 0; the quad puts its result in
+        // frame 2. Frame 0 must not keep it — what is looked at is where the
+        // ink lands, not where the group was authored.
+        let list = list(
+            3,
+            vec![DrawOp::Layer {
+                ops: vec![fill(Rect::new(10.0, 10.0, 40.0, 40.0))],
+                effect: LayerEffect::Warp(quad(Rect::new(210.0, 10.0, 40.0, 40.0))),
+            }],
+        );
+
+        assert!(list.frame_view(0).ops.is_empty(), "frame 0 shows nothing of it");
+        assert_eq!(list.frame_view(2).ops.len(), 1, "frame 2 is where it lands");
     }
 
     #[test]

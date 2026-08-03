@@ -97,6 +97,8 @@ status: complete
 | 2026-08-01 | *Review fixes, layer 4.* The link-escape test uses a Windows **junction** when `symlink_dir` is denied, and a failure to create either now fails the test | It returned early when the link could not be made, which on Windows needs a privilege developer machines usually lack — so the single test covering the one case lexical checks cannot catch reported "ok" in 0.00 s having tested nothing. A junction needs no privilege and redirects a directory the same way; the test now takes 6.96 s, which is what running looks like | Mark it `#[ignore]` on Windows (honest, but the platform most likely to ship this binary never runs it); assert something weaker that does not need a link (tests the lexical checks, which were never the risk) |
 | 2026-08-01 | *Review fixes, layer 4.* Fonts are provisioned once per run, not once per locale × device | Neither the request nor the answer varies by combination, so the per-combination call re-read and re-parsed every file in `fonts/` for each one. Measured at ~0.1 ms for the bundled face — invisible — but a 16 MB CJK family across a twenty-combination matrix is 320 MB of pointless I/O, and `Laid` no longer carries a `FontSet` at all, so layout and raster are structurally guaranteed the same faces | Cache inside the provider (a second cache to invalidate, when the caller already knows the run's lifetime); leave it (fine until the first CJK project, which is exactly who §11 is for) |
 | 2026-08-01 | *Implementation, layer 4.* `marquee-render::bundled` added, exposing the Noto Sans bytes as a public constant | §6.3 requires a Latin sans that is always present, and constraint #4 means 'always present' has to mean compiled in. Both the CLI and the Phase 2 WASM driver need the same 550 KB, and a second copy would be a second thing to keep in step. **Addition to layer 3 beyond the plan, flagged under the Zero Impl Rule** | `include_bytes!` across the crate boundary from the driver (a relative path into another crate's directory, which breaks the moment either moves); vendor a second copy per driver |
+| 2026-08-02 | **Phase 4 amendment** ([[depth]], constraint #5). The IR gains `LayerEffect::Warp(Quad)`, additive and `Copy`-preserving: a group is rendered offscreen and mapped onto the quad, with `raster/` choosing the subdivision. `DrawOp::Mesh` is unchanged and its executor now serves both | §5.3's homography needs to warp a *composed* device — bezel, screen, cutout, buttons, glare — and `DrawOp::Mesh` can only warp an asset bitmap. Carrying the quad rather than the cells keeps `LayerEffect` `Copy` and leaves curve flattening and cell count in the stage that knows the render scale, which is where this crate already puts both | `PathData::Polygon` so `layout/` could project the shapes instead (breaks `PathData`'s `Copy` across 62 use sites, and puts flattening in the IR against the rationale written on the type) |
+| 2026-08-02 | **Phase 4 fix to layer 3's slicing.** `DrawOp::translated` now translates a `Layer`'s *effect* as well as its ops — a `Transform` is conjugated, a `Warp`'s quad moves. And `EVERYWHERE` is ±1e9 rather than `f32::MAX`-wide | Both were latent defects in code Phase 4 extends. A rotation matrix bakes in the point it turns about, so translating only the ops left `TextBlock.rotation` turning about its pre-slice centre — displaced in every frame after the first. And `tiny-skia` refuses a rectangle as wide as `f32::MAX`, so any group whose source region was unbounded silently got no offscreen and drew nothing. Regression tests for both | Leave them and work around each in Phase 4 (the first breaks rotated captions today; the second is a trap for the next effect that cannot bound its source) |
 
 
 ## Design: Level 1 -- Capabilities
@@ -764,7 +766,12 @@ pub enum DrawOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LayerEffect { Blur { sigma: f32 }, Opacity(f32), Offset(Point) }
+/// `Transform` added by layer 2 (2026-07-31); `Warp` added by Phase 4
+/// ([[depth]], 2026-08-02) — §5.3's homography, carrying the target quad while
+/// `raster/` chooses the subdivision. Both additive; no variant changed shape.
+pub enum LayerEffect {
+    Blur { sigma: f32 }, Opacity(f32), Offset(Point), Transform(Affine), Warp(Quad),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshCell { pub src: Rect, pub transform: Affine, pub clip: Quad }
