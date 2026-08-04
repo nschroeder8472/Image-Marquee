@@ -490,8 +490,9 @@ fn paint_glyphs<S: AssetSource>(
     runs.into_iter()
         .map(|(font, run)| {
             let color = match fonts.color_glyphs(font) {
-                Some(ColorGlyphs::Colr) => GlyphColor::Colr,
+                Some(ColorGlyphs::Colr) => GlyphColor::Colr(paint.clone()),
                 Some(ColorGlyphs::Bitmap) => GlyphColor::Bitmap,
+                Some(ColorGlyphs::Svg) => GlyphColor::Svg,
                 None => GlyphColor::Monochrome(paint.clone()),
             };
             DrawOp::Glyphs(GlyphRun { color, stroke, ..run })

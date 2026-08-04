@@ -27,6 +27,16 @@ use crate::fs::{FsAssetSource, FsFontProvider, FsSceneStore};
 /// than assumed.
 const DEFAULT_LOCALE: &str = "en-US";
 
+/// How much decoded RGBA one `marquee` process retains.
+///
+/// Larger than the renderer's own default because this is one instance with a
+/// native address space, not one of §3.3's N browser workers — and a `render`
+/// walks the whole matrix through a single cache. Still bounded: a three-locale
+/// project at two device classes decodes ~48 screenshots, and unbounded that is
+/// most of a gigabyte held for the life of a command that only ever needs the
+/// one frame it is drawing.
+const DECODED_BUDGET: usize = 512 * 1024 * 1024;
+
 /// One project, with its four ports open.
 pub struct Session {
     pub root: PathBuf,
@@ -41,7 +51,7 @@ impl Session {
         let root = root.as_ref().to_path_buf();
         Self {
             store: FsSceneStore::new(&root),
-            assets: AssetCache::new(FsAssetSource::new(&root)),
+            assets: AssetCache::with_budget(FsAssetSource::new(&root), DECODED_BUDGET),
             fonts: FsFontProvider::new(&root),
             catalog: DeviceCatalog::bundled(),
             root,

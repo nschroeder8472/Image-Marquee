@@ -20,6 +20,7 @@
 //!   happy path being covered.
 
 mod api;
+mod mcp;
 mod state;
 mod watch;
 
@@ -117,6 +118,7 @@ pub fn router(state: Arc<ServeState>) -> Router {
             "/api/export",
             post(api::post_export).layer(DefaultBodyLimit::max(MAX_ENCODED_BYTES)),
         )
+        .route("/mcp", post(mcp::post))
         .route("/ws", get(watch::subscribe))
         .with_state(state);
 
@@ -264,6 +266,17 @@ mod tests {
 
     fn get(path: &str) -> Request<Body> {
         Request::builder().uri(path).body(Body::empty()).expect("a valid request")
+    }
+
+
+    /// A JSON-RPC body, the way an MCP client sends one.
+    fn post_json(path: &str, body: &'static str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .expect("a valid request")
     }
 
     fn revision_from(headers: &HeaderMap) -> String {
@@ -506,13 +519,41 @@ mod tests {
 
     // ---- the rest of the surface
 
+    /// Written as a loop over the listing rather than against a face id: the
+    /// browser fetches *everything* `/api/fonts` advertises, so a face that is
+    /// listed and cannot be downloaded is a face the preview silently renders
+    /// without — and the count in the test beside this one can be updated
+    /// without noticing that the second entry was never fetched.
+    #[tokio::test]
+    async fn every_listed_face_can_be_downloaded() {
+        let project = Project::new("serve-fonts-all");
+
+        let (_, _, listed) = call(&project, get("/api/fonts")).await;
+        let listed: Vec<serde_json::Value> = serde_json::from_slice(&listed).expect("JSON");
+        assert!(!listed.is_empty(), "there is always at least the bundled sans");
+
+        for face in &listed {
+            let face_id = face["face_id"].as_str().expect("a face id");
+
+            let (status, _, bytes) =
+                call(&project, get(&format!("/api/fonts/{face_id}"))).await;
+
+            assert_eq!(status, StatusCode::OK, "{face_id} is listed but not downloadable");
+            assert_eq!(
+                bytes.len() as u64,
+                face["size"].as_u64().expect("a size"),
+                "{face_id} served bytes that are not the face it was listed as"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_bundled_face_is_listed_and_downloadable() {
         let project = Project::new("serve-fonts");
 
         let (_, _, listed) = call(&project, get("/api/fonts")).await;
         let listed: Vec<serde_json::Value> = serde_json::from_slice(&listed).expect("JSON");
-        assert_eq!(listed.len(), 1, "a project with no fonts/ has only the bundled face");
+        assert_eq!(listed.len(), 2, "a project with no fonts/ has the two bundled faces");
         let face_id = listed[0]["face_id"].as_str().expect("a face id").to_owned();
 
         let (status, headers, bytes) =
@@ -654,5 +695,63 @@ mod tests {
         let config = ServeConfig::new(project.path(), "scene.json").expect("configures");
 
         assert!(config.bind.ip().is_loopback(), "/api/* is an unauthenticated write API");
+    }
+
+    /// §4.2's route table is complete only as of Phase 6, and this is the route
+    /// that completes it. The same dispatch the stdio transport drives, so this
+    /// asserts the wiring rather than the tools.
+    #[tokio::test]
+    async fn the_mcp_route_answers_a_tools_call() {
+        let project = Project::new("serve-mcp");
+
+        let (status, headers, body) = call(
+            &project,
+            post_json(
+                "/mcp",
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_devices"}}"#,
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .is_some_and(|value| value.to_str().unwrap_or_default().contains("json")),
+            "a JSON-RPC client branches on this"
+        );
+        let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(answer["id"], serde_json::json!(1));
+        let text = answer["result"]["content"][0]["text"].as_str().expect("a text block");
+        assert!(text.contains("iphone-6.9"), "{text}");
+    }
+
+    /// A notification has no reply, over HTTP as over stdio. Answering one
+    /// leaves a client holding a response it cannot match to any call.
+    #[tokio::test]
+    async fn a_notification_over_http_is_accepted_with_no_body() {
+        let project = Project::new("serve-mcp-notify");
+
+        let (status, _, body) = call(
+            &project,
+            post_json("/mcp", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(body.is_empty(), "a notification has no reply");
+    }
+
+    /// A broken body must not take the file bridge down with it — the editor is
+    /// on the same server.
+    #[tokio::test]
+    async fn a_malformed_mcp_body_is_answered_rather_than_dropped() {
+        let project = Project::new("serve-mcp-broken");
+
+        let (status, _, body) = call(&project, post_json("/mcp", "{ not json")).await;
+
+        assert_eq!(status, StatusCode::OK, "JSON-RPC reports parse errors in-band");
+        let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(answer["error"]["code"], serde_json::json!(-32700));
     }
 }

@@ -266,18 +266,11 @@ fn rendering_the_same_project_twice_produces_identical_files() {
     assert_eq!(once, again, "constraint #3, through the command a user actually runs");
 }
 
-/// Pins a **gap between §11 and the code**, so it is visible rather than
-/// discovered again later.
-///
-/// §11 says "screenshots resolve per-locale from `shots/{locale}/`", but an
-/// `AssetRef` is a literal path and nothing substitutes the locale into it —
-/// resolution localizes captions and nothing else. So a second locale re-uses
-/// whatever paths the document literally names, and this test asserts that,
-/// not the spec's sentence. Closing the gap is a domain-layer change and is
-/// recorded as an open question.
+/// A path with no `{locale}` in it means the same file for every locale, which
+/// is every document written before the convention existed.
 #[test]
-fn a_second_locale_reuses_the_asset_paths_the_document_literally_names() {
-    let project = spec_project("e2e-locale");
+fn a_literal_asset_path_is_shared_by_every_locale() {
+    let project = spec_project("e2e-locale-literal");
     let session = Session::open(project.path());
     let args = RenderArgs { locales: vec!["de-DE".to_owned()], ..render_args("scene.json") };
 
@@ -286,7 +279,73 @@ fn a_second_locale_reuses_the_asset_paths_the_document_literally_names() {
     assert_eq!(exit, Exit::Clean);
     assert!(
         project.path().join("out/de-DE/iphone-6.9").is_dir(),
-        "the export directory is per-locale even though the screenshots are not"
+        "a document naming shots/en-US/ literally still renders de-DE from those files"
+    );
+}
+
+/// Capability 1's criterion, through the command a user actually runs: drop a
+/// second locale's screenshots beside the first, list both locales, and **one**
+/// render produces two sets showing different images — with no edit to the
+/// document between them.
+///
+/// Asserted on the pixels rather than on the directory listing, because the
+/// failure this closes wrote a full, plausible set of files for the second
+/// locale built on the first one's screenshots.
+#[test]
+fn each_locale_renders_the_screenshots_from_its_own_directory() {
+    let project = Project::new("e2e-locale-placeholder");
+    project.write("scene.json", SPEC_EXAMPLE.replace("shots/en-US/", "shots/{locale}/").as_bytes());
+    for (file, en, ja) in [
+        ("01-record", [220, 80, 80, 255], [30, 30, 30, 255]),
+        ("02-diarize", [80, 180, 120, 255], [30, 30, 30, 255]),
+        ("03-summary", [90, 110, 220, 255], [30, 30, 30, 255]),
+    ] {
+        project.write(&format!("shots/en-US/{file}.png"), &screenshot(en));
+        project.write(&format!("shots/ja-JP/{file}.png"), &screenshot(ja));
+    }
+    let session = Session::open(project.path());
+    let args = RenderArgs {
+        locales: vec!["en-US".to_owned(), "ja-JP".to_owned()],
+        ..render_args("scene.json")
+    };
+
+    let exit = verbs::render::run(&session, &args);
+
+    assert_eq!(exit, Exit::Clean);
+    let frame = "iphone-6.9/1_every-word-captured-on-device.png";
+    let english = fs::read(project.path().join(format!("out/en-US/{frame}"))).expect("exported");
+    let japanese = fs::read(project.path().join(format!("out/ja-JP/{frame}"))).expect("exported");
+    assert_ne!(
+        english, japanese,
+        "§11: ja-JP must render shots/ja-JP/, not the en-US screenshots again"
+    );
+}
+
+/// The other half of §11's promise: a locale whose screenshots are **missing**
+/// fails the run rather than quietly shipping another locale's.
+#[test]
+fn a_locale_without_its_screenshots_fails_rather_than_borrowing_anothers() {
+    let project = Project::new("e2e-locale-missing");
+    project.write("scene.json", SPEC_EXAMPLE.replace("shots/en-US/", "shots/{locale}/").as_bytes());
+    for (file, colour) in [
+        ("01-record", [220, 80, 80, 255]),
+        ("02-diarize", [80, 180, 120, 255]),
+        ("03-summary", [90, 110, 220, 255]),
+    ] {
+        project.write(&format!("shots/en-US/{file}.png"), &screenshot(colour));
+    }
+    let session = Session::open(project.path());
+    let args = RenderArgs {
+        locales: vec!["en-US".to_owned(), "ja-JP".to_owned()],
+        ..render_args("scene.json")
+    };
+
+    let exit = verbs::render::run(&session, &args);
+
+    assert_ne!(exit, Exit::Clean, "a missing ja-JP screenshot is a failed run");
+    assert!(
+        !project.path().join("out/ja-JP/iphone-6.9").exists(),
+        "nothing is written for the locale whose screenshots are absent"
     );
 }
 
@@ -296,4 +355,277 @@ fn the_device_catalog_reads_out_without_a_project() {
     let session = Session::open(project.path());
 
     assert_eq!(verbs::scaffold::devices(&session.catalog), Exit::Clean);
+}
+
+// ---------------------------------------------------------- §9.2 over MCP ---
+
+/// The tools against a real project, in the order a model would call them.
+///
+/// Every unit test in `mcp::` drives a single tool against a temporary
+/// directory with no project in it. This is the one that proves the stages
+/// compose: a draft that is valid, a patch that lands, a lock that holds, and
+/// pixels that come back — the whole of §9.2's loop, and the only place a
+/// defect *between* two tools can show.
+mod mcp_tools {
+    use serde_json::{Value, json};
+
+    use crate::fs::testing::Project;
+    use crate::mcp::Server;
+    use crate::pipeline::Session;
+
+    use super::screenshot;
+
+    /// One `tools/call`, unwrapped to the payload the model actually reads.
+    fn call(server: &Server, name: &str, arguments: Value) -> Value {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        let answer = server.handle_body(&body.to_string()).expect("a reply");
+        assert!(answer["error"].is_null(), "{name} failed the call itself: {answer}");
+
+        let text = answer["result"]["content"][0]["text"].as_str().expect("a text block");
+        let mut payload: Value = serde_json::from_str(text).expect("the payload is JSON");
+        payload["_isError"] = answer["result"]["isError"].clone();
+        payload
+    }
+
+    fn project_with_shots(name: &str) -> Project {
+        let project = Project::new(name);
+        for (file, colour) in [("01.png", [220, 80, 80, 255]), ("02.png", [80, 180, 120, 255])] {
+            project.write(&format!("shots/en-US/{file}"), &screenshot(colour));
+        }
+        project
+    }
+
+    #[test]
+    fn a_draft_is_a_document_this_build_will_render() {
+        let project = project_with_shots("mcp-draft");
+        let server = Server::new(Session::open(project.path()));
+
+        let drafted = call(
+            &server,
+            "draft_scene",
+            json!({
+                "description": "two frames",
+                "screenshots": ["shots/en-US/01.png", "shots/en-US/02.png"],
+            }),
+        );
+        assert_eq!(drafted["frames"], json!(2));
+        assert_eq!(drafted["_isError"], json!(false));
+
+        // The point of the tool: what it wrote passes this build's own check.
+        let validated = call(&server, "validate", json!({}));
+        assert_eq!(validated["ok"], json!(true), "the draft does not validate: {validated}");
+    }
+
+    /// §9.1: "locked properties are excluded from the patch. Hand-tune frame 2,
+    /// then ask for a darker palette across the set, and frame 2's locked
+    /// values survive." Through the tools rather than through `apply_patch`,
+    /// because the tool is what a model actually reaches for.
+    #[test]
+    fn a_patch_lands_and_a_locked_property_survives_it() {
+        let project = project_with_shots("mcp-patch");
+        let server = Server::new(Session::open(project.path()));
+        call(
+            &server,
+            "draft_scene",
+            json!({ "screenshots": ["shots/en-US/01.png", "shots/en-US/02.png"] }),
+        );
+
+        // Lock frame 1's caption, the way the inspector's padlock does.
+        call(
+            &server,
+            "patch_scene",
+            json!({ "patch": { "meta": { "locks": ["/frames/1/caption/text"] } } }),
+        );
+
+        let patched = call(
+            &server,
+            "patch_scene",
+            json!({
+                "patch": {
+                    "frames": [
+                        { "caption": { "text": "Reached" } },
+                        { "caption": { "text": "Refused" } },
+                    ],
+                },
+            }),
+        );
+
+        assert_eq!(
+            patched["locked_out"].as_array().expect("a list"),
+            &vec![json!("/frames/1/caption/text")],
+            "the lock has to be reported, not silently applied: {patched}"
+        );
+
+        let document = std::fs::read_to_string(project.path().join("scene.json")).expect("saved");
+        assert!(document.contains("Reached"), "the unlocked caption did not land");
+        assert!(!document.contains("Refused"), "a locked caption was overwritten");
+    }
+
+    /// §9.2: "`preview: true` returns downsampled base64" — and §5.5 forbids a
+    /// preview ever reaching `out/`, so this asserts both halves.
+    #[test]
+    fn a_preview_render_returns_pixels_and_writes_nothing() {
+        let project = project_with_shots("mcp-preview");
+        let server = Server::new(Session::open(project.path()));
+        call(&server, "draft_scene", json!({ "screenshots": ["shots/en-US/01.png"] }));
+
+        let rendered = call(&server, "render", json!({ "preview": true }));
+
+        let images = rendered["images"].as_array().expect("a list of images");
+        assert_eq!(images.len(), 1, "one frame, one image: {rendered}");
+        let encoded = images[0]["png_base64"].as_str().expect("base64");
+        assert!(encoded.starts_with("iVBORw0KGgo"), "that is not a PNG");
+        assert!(rendered["written"].as_array().expect("a list").is_empty());
+        assert!(
+            !project.path().join("out").exists(),
+            "§5.5: a preview is not submittable and must never land in out/"
+        );
+    }
+
+    #[test]
+    fn a_full_render_writes_the_set_and_reports_what_it_wrote() {
+        let project = project_with_shots("mcp-render");
+        let server = Server::new(Session::open(project.path()));
+        call(&server, "draft_scene", json!({ "screenshots": ["shots/en-US/01.png"] }));
+
+        let rendered = call(&server, "render", json!({}));
+
+        assert_eq!(rendered["written"].as_array().expect("a list").len(), 1);
+        assert!(rendered["images"].as_array().expect("a list").is_empty());
+        assert!(project.path().join("out/en-US/iphone-6.9").is_dir());
+    }
+
+    /// §9.2's reason for the tool: the accent is read off the app, not guessed.
+    #[test]
+    fn a_screenshot_reports_the_colour_a_draft_should_theme_to() {
+        let project = project_with_shots("mcp-analyze");
+        let server = Server::new(Session::open(project.path()));
+
+        let analysis = call(&server, "analyze_screenshot", json!({ "path": "shots/en-US/01.png" }));
+
+        assert_eq!(analysis["width"], json!(320));
+        let accent = analysis["accent"].as_str().expect("an accent");
+        assert!(
+            accent.starts_with("#D") || accent.starts_with("#C"),
+            "the fixture is a flat red: {accent}"
+        );
+    }
+
+    /// A broken document is bad news about the project, not a broken call — so
+    /// it comes back as a result the model can read and act on.
+    #[test]
+    fn a_document_that_will_not_parse_is_a_result_rather_than_a_transport_error() {
+        let project = Project::new("mcp-broken");
+        project.write("scene.json", b"{ not json");
+        let server = Server::new(Session::open(project.path()));
+
+        let validated = call(&server, "validate", json!({}));
+
+        assert_eq!(validated["_isError"], json!(true));
+        assert!(!validated["diagnostics"].as_array().expect("a list").is_empty());
+    }
+
+    /// §9.2's contract, and the one the editor and this server share: every
+    /// diagnostic addresses the document it came from.
+    #[test]
+    fn every_diagnostic_carries_a_pointer_into_the_document() {
+        let project = Project::new("mcp-pointers");
+        project.write("scene.json", br#"{ "version": 1, "frames": [ { "device": {} } ] }"#);
+        let server = Server::new(Session::open(project.path()));
+
+        let validated = call(&server, "validate", json!({}));
+
+        let diagnostics = validated["diagnostics"].as_array().expect("a list");
+        assert!(!diagnostics.is_empty(), "a frame with no screenshot must be reported");
+        for diagnostic in diagnostics {
+            let path = diagnostic["path"].as_str().expect("a path");
+            assert!(
+                path.is_empty() || path.starts_with('/'),
+                "'{path}' is not a JSON Pointer — §9.2 rests on these"
+            );
+        }
+    }
+
+    /// The MCP layer is a *second* unauthenticated write surface on the same
+    /// server, so it has to reach the filesystem through the same choke point
+    /// `/api/*` does. `ScenePath` and `FsSceneStore` route every read and write
+    /// through `resolve_in_root` — this proves the tool inherits it rather than
+    /// having found its own way out.
+    #[test]
+    fn a_tool_cannot_write_a_document_outside_the_project() {
+        let project = project_with_shots("mcp-traversal");
+        let server = Server::new(Session::open(project.path()));
+
+        let drafted = call(
+            &server,
+            "draft_scene",
+            json!({
+                "scene": "../escaped.json",
+                "screenshots": ["shots/en-US/01.png"],
+            }),
+        );
+
+        assert_eq!(drafted["_isError"], json!(true), "containment must refuse it: {drafted}");
+        assert!(
+            !project.path().parent().expect("a parent").join("escaped.json").exists(),
+            "a document was written outside the project directory"
+        );
+    }
+
+    /// The same door, on the read side.
+    #[test]
+    fn a_tool_cannot_read_an_image_outside_the_project() {
+        let project = project_with_shots("mcp-traversal-read");
+        let server = Server::new(Session::open(project.path()));
+
+        let analysis =
+            call(&server, "analyze_screenshot", json!({ "path": "../../secrets.png" }));
+
+        assert_eq!(analysis["_isError"], json!(true), "containment must refuse it: {analysis}");
+    }
+
+    /// §9.1 is propose-then-apply, and a model calling `draft_scene` cannot see
+    /// the document it is about to replace. Refusing beats a tuned scene
+    /// disappearing into a starting skeleton with nothing said about it.
+    #[test]
+    fn a_draft_refuses_to_replace_a_document_that_is_already_there() {
+        let project = project_with_shots("mcp-draft-guard");
+        let server = Server::new(Session::open(project.path()));
+        call(&server, "draft_scene", json!({ "screenshots": ["shots/en-US/01.png"] }));
+        call(&server, "patch_scene", json!({ "patch": { "frames": [{ "caption": { "text": "Tuned" } }] } }));
+
+        let again = call(
+            &server,
+            "draft_scene",
+            json!({ "screenshots": ["shots/en-US/01.png", "shots/en-US/02.png"] }),
+        );
+
+        assert_eq!(again["_isError"], json!(true), "the second draft must be refused");
+        let document = std::fs::read_to_string(project.path().join("scene.json")).expect("saved");
+        assert!(document.contains("Tuned"), "the tuned caption was destroyed: {document}");
+    }
+
+    #[test]
+    fn a_draft_replaces_the_document_when_the_caller_says_it_meant_to() {
+        let project = project_with_shots("mcp-draft-overwrite");
+        let server = Server::new(Session::open(project.path()));
+        call(&server, "draft_scene", json!({ "screenshots": ["shots/en-US/01.png"] }));
+
+        let again = call(
+            &server,
+            "draft_scene",
+            json!({
+                "screenshots": ["shots/en-US/01.png", "shots/en-US/02.png"],
+                "overwrite": true,
+            }),
+        );
+
+        assert_eq!(again["_isError"], json!(false));
+        assert_eq!(again["frames"], json!(2));
+    }
 }

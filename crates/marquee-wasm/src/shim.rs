@@ -58,6 +58,14 @@ impl MarqueeSession {
         self.core.has_font(face_id)
     }
 
+    /// How much decoded RGBA this instance may retain, in bytes.
+    ///
+    /// `u32` rather than `usize`: this is a `wasm32` target either way, and a
+    /// number crossing from JavaScript wants a width the boundary agrees on.
+    pub fn set_asset_budget(&mut self, bytes: u32) {
+        self.core.set_asset_budget(bytes as usize);
+    }
+
     /// `strings/{locale}.json`, as the host read it. Without it a `key` lookup
     /// resolves to nothing in the browser and to text in the CLI.
     pub fn put_strings(&mut self, locale: &str, table_json: &str) -> Result<(), JsValue> {

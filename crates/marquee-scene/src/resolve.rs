@@ -20,6 +20,7 @@ use serde_json::Value;
 use crate::background::Background;
 use crate::devices::{DeviceCatalog, DeviceSpec};
 use crate::diagnostics::{Diagnostic, DiagnosticCode, Outcome};
+use crate::elements::TextFill;
 use crate::scene::{FrameSpec, Layout, Scene, SheetSpec};
 use crate::values::{
     Degrees, DeviceId, Dimension, JsonPointer, LocaleId, NamedRegion, Point, Pose, PoseAngles,
@@ -173,6 +174,7 @@ impl<'a> Resolver<'a> {
         let sheet = match typed::<SheetSpec>(sheet, &sheet_path) {
             Ok(mut sheet) => {
                 concretize_sheet(&mut sheet, spec.screen);
+                localize_sheet(&mut sheet, locale);
                 sheet
             }
             Err(diagnostic) => {
@@ -186,6 +188,7 @@ impl<'a> Resolver<'a> {
             match typed::<FrameSpec>(value, &at) {
                 Ok(mut frame) => {
                     concretize_frame(&mut frame, spec.screen);
+                    localize_frame(&mut frame, locale);
                     frames.push(frame);
                 }
                 Err(diagnostic) => {
@@ -434,6 +437,44 @@ impl Expansion<'_> {
     }
 }
 
+/// Rewrites every asset path in a frame for the run's locale (§11).
+///
+/// A typed pass, deliberately — not part of the untyped walk that expands
+/// `@tokens`. `{locale}` carries a marker, so an untyped rewrite would be
+/// *possible*; it would also rewrite a caption reading "Save {locale} files",
+/// because only the typed slot knows a path from prose. That is the same
+/// collision that keeps poses and named regions out of the untyped pass.
+fn localize_frame(frame: &mut FrameSpec, locale: &LocaleId) {
+    if let Some(background) = frame.background.as_mut() {
+        localize_background(background, locale);
+    }
+    for text in [frame.caption.as_mut(), frame.subcaption.as_mut()].into_iter().flatten() {
+        if let Some(TextFill::ClippedImage { src }) = text.fill.as_mut() {
+            *src = src.for_locale(locale);
+        }
+    }
+    if let Some(device) = frame.device.as_mut() {
+        if let Some(source) = device.source.as_mut() {
+            *source = source.for_locale(locale);
+        }
+        if let Some(bezel) = device.bezel_image.as_mut() {
+            bezel.src = bezel.src.for_locale(locale);
+        }
+    }
+}
+
+fn localize_sheet(sheet: &mut SheetSpec, locale: &LocaleId) {
+    if let Some(background) = sheet.background.as_mut() {
+        localize_background(background, locale);
+    }
+}
+
+fn localize_background(background: &mut Background, locale: &LocaleId) {
+    if let Background::Image { src, .. } = background {
+        *src = src.for_locale(locale);
+    }
+}
+
 /// Expands the sigil-less semantic forms — poses, named regions, percentage
 /// pairs — now that the document is typed and each slot's meaning is known.
 ///
@@ -566,7 +607,7 @@ mod tests {
     use super::*;
     use crate::devices::{Bezel, DeviceSpec};
     use crate::elements::TextBlock;
-    use crate::values::{Pose, SizePx};
+    use crate::values::{AssetRef, Pose, SizePx};
 
     const FRAME: SizePx = SizePx { w: 1000, h: 2000 };
 
@@ -603,6 +644,173 @@ mod tests {
 
     fn caption_of(resolved: &ResolvedScene, index: usize) -> TextBlock {
         resolved.frames[index].caption.clone().expect("frame declares a caption")
+    }
+
+    /// §11: one document, every locale, each reading its own screenshots.
+    fn resolved_for(json: &str, tag: &str) -> ResolvedScene {
+        let catalog = catalog();
+        Resolver::new(&catalog)
+            .resolve(
+                &scene_from(json),
+                &LocaleId::new(tag).unwrap(),
+                &device(),
+                &StringTable::default(),
+            )
+            .output
+            .expect("resolves")
+    }
+
+    fn device_source(resolved: &ResolvedScene, index: usize) -> String {
+        resolved.frames[index]
+            .device
+            .as_ref()
+            .and_then(|device| device.source.as_ref())
+            .expect("frame declares a screenshot")
+            .to_string()
+    }
+
+    const LOCALIZED_SHOT: &str = r#"{ "version": 1, "output": { "devices": ["test-device"] },
+         "frames": [ { "device": { "source": "shots/{locale}/01.png" } } ] }"#;
+
+    #[test]
+    fn a_screenshot_path_resolves_into_the_locale_being_rendered() {
+        let resolved = resolved_for(LOCALIZED_SHOT, "ja-JP");
+
+        assert_eq!(device_source(&resolved, 0), "shots/ja-JP/01.png");
+    }
+
+    #[test]
+    fn the_same_document_reads_a_different_directory_for_each_locale() {
+        // The failure this replaces: a second locale silently re-using the
+        // first one's screenshots.
+        let english = resolved_for(LOCALIZED_SHOT, "en-US");
+        let japanese = resolved_for(LOCALIZED_SHOT, "ja-JP");
+
+        assert_ne!(device_source(&english, 0), device_source(&japanese, 0));
+    }
+
+    #[test]
+    fn a_path_without_the_placeholder_is_left_exactly_as_written() {
+        let plain = r#"{ "version": 1, "output": { "devices": ["test-device"] },
+             "frames": [ { "device": { "source": "shots/01.png" } } ] }"#;
+
+        let resolved = resolved_for(plain, "ja-JP");
+
+        assert_eq!(device_source(&resolved, 0), "shots/01.png", "documents predating §11 still work");
+    }
+
+    #[test]
+    fn every_occurrence_of_the_placeholder_is_replaced() {
+        let twice = r#"{ "version": 1, "output": { "devices": ["test-device"] },
+             "frames": [ { "device": { "source": "shots/{locale}/{locale}-01.png" } } ] }"#;
+
+        let resolved = resolved_for(twice, "de-DE");
+
+        assert_eq!(device_source(&resolved, 0), "shots/de-DE/de-DE-01.png");
+    }
+
+    #[test]
+    fn a_caption_that_happens_to_contain_the_placeholder_is_left_alone() {
+        // The reason this expansion is a typed pass: prose is not a path, and
+        // an untyped walk cannot tell them apart.
+        let prose = r#"{ "version": 1, "output": { "devices": ["test-device"] },
+             "frames": [ { "caption": { "text": "Save {locale} files" } } ] }"#;
+
+        let resolved = resolved_for(prose, "fr-FR");
+
+        assert_eq!(caption_of(&resolved, 0).text.as_deref(), Some("Save {locale} files"));
+    }
+
+    #[test]
+    fn every_kind_of_asset_path_is_localized_not_only_the_screenshot() {
+        let everywhere = r#"{ "version": 1, "output": { "devices": ["test-device"] },
+             "sheet": { "background": { "type": "image", "src": "art/{locale}/back.png" } },
+             "frames": [ {
+                "background": { "type": "image", "src": "art/{locale}/frame.png" },
+                "caption": { "text": "hi", "fill": { "type": "clipped-image", "src": "art/{locale}/fill.png" } },
+                "device": { "source": "shots/{locale}/01.png",
+                            "bezelImage": { "src": "bezels/{locale}/phone.png",
+                                            "screenInset": { "top": 1, "right": 1, "bottom": 1, "left": 1 } } }
+             } ] }"#;
+
+        let resolved = resolved_for(everywhere, "ko-KR");
+
+        let left = unexpanded(&resolved);
+        assert!(left.is_empty(), "these paths would read files that do not exist: {left:?}");
+        assert_eq!(device_source(&resolved, 0), "shots/ko-KR/01.png");
+    }
+
+    /// Every string in a resolved scene that still carries the placeholder.
+    ///
+    /// Walks the serialized document rather than its `Debug` rendering: what
+    /// reaches `AssetSource` is the serialized form, and a field whose `Debug`
+    /// differs from it would make the dump agree while the render fails.
+    fn unexpanded(resolved: &ResolvedScene) -> Vec<String> {
+        fn walk(value: &Value, found: &mut Vec<String>) {
+            match value {
+                Value::String(text) if text.contains(AssetRef::LOCALE_PLACEHOLDER) => {
+                    found.push(text.clone());
+                }
+                Value::Array(items) => items.iter().for_each(|item| walk(item, found)),
+                Value::Object(fields) => fields.values().for_each(|field| walk(field, found)),
+                _ => {}
+            }
+        }
+
+        // `ResolvedScene` is not `Serialize` — its sheet and frames are, and
+        // between them they hold every asset slot the schema declares, which
+        // the test below is what keeps true.
+        let document = serde_json::json!({ "sheet": resolved.sheet, "frames": resolved.frames });
+        let mut found = Vec::new();
+        walk(&document, &mut found);
+        found
+    }
+
+    /// The slots this list names are the ones `localize_frame` and
+    /// `localize_sheet` between them must reach.
+    ///
+    /// Derived from the schema rather than from the fixture above, for the
+    /// reason `check_ranges` reads the schema instead of naming fields: a
+    /// fixture only proves what it happens to contain, so a fifth asset slot
+    /// added later would ship unlocalized and silent. This fails instead, and
+    /// names the slot.
+    #[test]
+    fn the_schema_declares_exactly_the_asset_slots_localization_covers() {
+        fn walk(value: &Value, at: String, found: &mut Vec<String>) {
+            match value {
+                Value::Object(fields) => {
+                    if fields.get("$ref").and_then(Value::as_str) == Some("#/$defs/AssetRef") {
+                        found.push(at.clone());
+                    }
+                    for (key, child) in fields {
+                        walk(child, format!("{at}/{key}"), found);
+                    }
+                }
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        walk(item, format!("{at}/{index}"), found);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let schema = serde_json::to_value(Scene::json_schema()).expect("the schema serializes");
+        let mut slots = Vec::new();
+        walk(&schema, String::new(), &mut slots);
+        slots.sort();
+
+        assert_eq!(
+            slots,
+            [
+                "/$defs/Background/oneOf/5/properties/src",
+                "/$defs/BezelImage/properties/src",
+                "/$defs/DeviceElement/properties/source/anyOf/0",
+                "/$defs/TextFill/oneOf/2/properties/src",
+            ],
+            "an asset slot appeared or moved — teach `localize_frame` about it, \
+             add it to the fixture above, and then update this list"
+        );
     }
 
     #[test]

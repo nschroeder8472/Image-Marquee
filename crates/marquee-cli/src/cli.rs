@@ -5,8 +5,8 @@
 //! set-caption --frame 2` is the beginning of a second, worse editor, and the
 //! JSON is already the API.
 //!
-//! `mcp` belongs to Phase 6 and is absent rather than stubbed — a verb that
-//! parses and then apologizes is worse than one that does not exist.
+//! `mcp` landed in Phase 6 and completes §4.1's table; it is the one verb whose
+//! stdout is a protocol rather than a report.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -40,6 +40,11 @@ pub enum Command {
     Init(InitArgs),
     /// List the device classes this build knows.
     Devices,
+    /// Serve this project to an MCP client over stdin/stdout (§9.2).
+    ///
+    /// stdout carries JSON-RPC and nothing else — everything this process has
+    /// to say goes to stderr.
+    Mcp,
     /// Inspect the fonts a project can render with (§6.3).
     Fonts {
         #[command(subcommand)]
@@ -249,9 +254,19 @@ mod tests {
         assert_eq!(args.scene, "scene.json");
     }
 
+    /// Replaces `the_phase_six_verbs_are_absent_rather_than_stubbed`, which
+    /// asserted the opposite and was true only while §9.2 was unbuilt. A test
+    /// written to pin a gap has to be replaced by the change that closes it,
+    /// not left to pass for a reason that no longer exists.
     #[test]
-    fn the_phase_six_verbs_are_absent_rather_than_stubbed() {
-        assert!(Cli::try_parse_from(["marquee", "mcp"]).is_err());
+    fn the_mcp_verb_takes_no_arguments_of_its_own() {
+        let cli = Cli::try_parse_from(["marquee", "mcp"]).expect("parses");
+
+        assert!(matches!(cli.command, Command::Mcp));
+        // The project comes from `-C`, like every other verb — an MCP client
+        // launches this as a subprocess and has one place to say where.
+        let elsewhere = Cli::try_parse_from(["marquee", "-C", "/tmp/x", "mcp"]).expect("parses");
+        assert_eq!(elsewhere.project.as_deref(), Some(std::path::Path::new("/tmp/x")));
     }
 
     /// `/api/*` is an unauthenticated read *and* write API over the project

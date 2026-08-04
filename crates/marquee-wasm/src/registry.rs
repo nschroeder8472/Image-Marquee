@@ -114,26 +114,43 @@ impl AssetSource for RegistryAssets {
 }
 
 /// Faces the browser uploaded, plus the bundled Latin sans.
+///
+/// A sequence rather than a map: the order faces are uploaded in **is** the
+/// order the host listed them in — `/api/fonts` answers in the native driver's
+/// own load order and both upload paths walk that list in order — and load
+/// order decides what `FontSet::first` returns. Sorting by id instead put
+/// `bundled:noto-color-emoji` ahead of `bundled:noto-sans-regular`, which is a
+/// browser whose default face is an emoji font.
 #[derive(Clone, Default)]
 pub struct RegistryFonts {
-    faces: Rc<RefCell<BTreeMap<FaceId, Arc<[u8]>>>>,
+    faces: Rc<RefCell<FaceList>>,
 }
 
+/// Face ids and their bytes, in the order the host uploaded them.
+type FaceList = Vec<(FaceId, Arc<[u8]>)>;
+
 impl RegistryFonts {
+    /// Re-uploading a face replaces its bytes **in place**: a face that changes
+    /// must not change where it sits in the fallback walk.
     pub fn put(&self, face_id: &str, bytes: Arc<[u8]>) {
-        self.faces.borrow_mut().insert(face_id.to_owned(), bytes);
+        let mut faces = self.faces.borrow_mut();
+        match faces.iter_mut().find(|(id, _)| id == face_id) {
+            Some((_, held)) => *held = bytes,
+            None => faces.push((face_id.to_owned(), bytes)),
+        }
     }
 
     pub fn has(&self, face_id: &str) -> bool {
-        self.faces.borrow().contains_key(face_id)
+        self.faces.borrow().iter().any(|(id, _)| id == face_id)
     }
 
     /// Every face this host can supply, in load order.
     ///
-    /// The bundled face first, then the uploaded ones by id. Order is fixed
-    /// rather than incidental because `FontSet::first` — what a text block with
-    /// no declared family gets — reads off it, and `BTreeMap` iteration is the
-    /// same on both targets while upload order is not.
+    /// The bundled face first, then the uploaded ones in the order the host
+    /// listed them. Order is fixed rather than incidental because
+    /// `FontSet::first` — what a text block with no declared family gets —
+    /// reads off it, and the native driver's listing is the one order both
+    /// targets can agree on.
     ///
     /// The built-in copy is skipped when an upload carries the same bytes. The
     /// host discovers its font set from `theme.fallbacks` and fetches each face
@@ -145,7 +162,8 @@ impl RegistryFonts {
         let mut fonts = FontSet::default();
         let mut diagnostics = Vec::new();
 
-        let uploaded: Vec<Arc<[u8]>> = self.faces.borrow().values().cloned().collect();
+        let uploaded: Vec<Arc<[u8]>> =
+            self.faces.borrow().iter().map(|(_, bytes)| Arc::clone(bytes)).collect();
         let already_uploaded =
             uploaded.iter().any(|bytes| bytes.as_ref() == bundled::NOTO_SANS);
         let built_in = (!already_uploaded).then(|| Arc::<[u8]>::from(bundled::NOTO_SANS));
@@ -344,6 +362,27 @@ mod tests {
         fonts.put("bundled:noto-sans-regular", bundled::NOTO_SANS.into());
 
         assert_eq!(fonts.available().len(), 1, "the same bytes are the same face");
+    }
+
+    /// The host lists its faces in one order and uploads them in that order —
+    /// `bundled:noto-sans-regular` first, `bundled:noto-color-emoji` second,
+    /// then whatever is in `fonts/`. `FontSet::first` reads off position 0, so
+    /// the two targets agree about the default face only if this driver keeps
+    /// the order it was given rather than imposing one of its own.
+    #[test]
+    fn the_default_face_is_the_one_the_host_listed_first() {
+        let fonts = RegistryFonts::default();
+        fonts.put("bundled:noto-sans-regular", bundled::NOTO_SANS.into());
+        fonts.put("bundled:noto-color-emoji", bundled::NOTO_COLOR_EMOJI.into());
+
+        let set = fonts.load(&FontRequest::default()).output.expect("loads");
+        let first = set.first().expect("at least one face");
+
+        assert_eq!(
+            set.spec_of(first).family.as_str(),
+            "Noto Sans",
+            "an emoji face at position 0 makes every unstyled caption tofu"
+        );
     }
 
     #[test]

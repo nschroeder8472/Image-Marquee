@@ -134,6 +134,17 @@ impl MarqueeCore {
         self.provider.has(face_id)
     }
 
+    /// How much decoded RGBA this instance may retain.
+    ///
+    /// The host sets it because the host is the one that knows how many
+    /// instances there are: §3.3's export pool divides a ceiling among N
+    /// workers, and each of them holds screenshots that decode to ~15 MiB
+    /// apiece. Only affects what is kept between renders — never what a render
+    /// produces, since decoding is deterministic.
+    pub fn set_asset_budget(&mut self, bytes: usize) {
+        self.assets.set_budget(bytes);
+    }
+
     /// Takes `strings/{locale}.json` as the host read it off disk.
     pub fn put_strings(&mut self, locale: &str, table_json: &str) -> Result<(), HostError> {
         let locale = LocaleId::new(locale)

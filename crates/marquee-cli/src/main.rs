@@ -9,6 +9,8 @@
 mod cli;
 #[cfg(test)]
 mod end_to_end;
+mod fonts;
+mod mcp;
 mod fs;
 mod paths;
 mod pipeline;
@@ -47,6 +49,7 @@ fn main() -> ExitCode {
         Command::Init(args) => verbs::scaffold::init(&session, args.directory.as_deref()),
         Command::Devices => verbs::scaffold::devices(&session.catalog),
         Command::Fonts { command } => verbs::scaffold::fonts(&session, command),
+        Command::Mcp => mcp::stdio::run(session),
     };
 
     exit.into()

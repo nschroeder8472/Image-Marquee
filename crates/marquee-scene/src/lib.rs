@@ -23,7 +23,7 @@ pub use parse::{RawScene, collect_unknown_keys, parse_scene, parse_value};
 pub use patch::{LockSet, MergePatch, PatchResult, apply_patch};
 pub use resolve::{ConcreteValue, Provenance, ResolvedScene, Resolver, StringTable};
 pub use store::SceneStore;
-pub use validate::{BitDepth, ComplianceProfile, FlattenPolicy, check_compliance};
+pub use validate::{BitDepth, ComplianceProfile, FlattenPolicy, MAX_FRAMES, check_compliance};
 pub use diagnostics::{Diagnostic, DiagnosticCode, Outcome, Severity};
 pub use elements::{
     Anchor, BezelImage, BoxFit, BoxSpec, DeviceElement, Glare, Shadow, ShadowPreset, ShadowSpec,

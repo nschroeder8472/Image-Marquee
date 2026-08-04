@@ -19,7 +19,11 @@ use crate::scene::Scene;
 use crate::values::{JsonPointer, Rgb, SchemaVersion, SizePx, TokenName};
 
 /// Beyond this, a set is unwieldy and most stores stop showing them (§5.5).
-const MAX_FRAMES: usize = 10;
+///
+/// Public because it bounds more than validation: a renderer sizing a cache
+/// wants the largest filmstrip that can exist, and deriving that from a second
+/// copy of the number is how the two would eventually disagree.
+pub const MAX_FRAMES: usize = 10;
 
 /// What an encoded PNG must satisfy before it is written.
 #[derive(Clone, Debug, PartialEq)]

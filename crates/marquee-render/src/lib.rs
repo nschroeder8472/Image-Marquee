@@ -8,6 +8,7 @@
 //! Layers 1–3 of the implementation plan: ports, the IR, fonts, assets, layout,
 //! and the rasterizer and encoder that turn a `DrawList` into a submittable PNG.
 
+pub mod analyze;
 pub mod assets;
 pub mod bundled;
 pub mod encode;
@@ -20,6 +21,7 @@ pub mod raster;
 #[cfg(test)]
 mod test_fonts;
 
+pub use analyze::{Analysis, analyze};
 pub use assets::{AssetCache, AssetId, AssetMeta, Bitmap, ColorSpace};
 pub use fonts::{
     ClusterFont, ColorGlyphs, FaceMetrics, FontFaceInfo, FontId, FontSet, GlyphId, Outliner,
