@@ -11,7 +11,7 @@
 //! hand over encoded bytes and this module owns everything after that,
 //! including the Display P3 → sRGB conversion §5.5 requires.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -99,6 +99,34 @@ pub const MAX_ENCODED_BYTES: usize = 20 * 1024 * 1024;
 /// work fits with headroom and the bomb does not.
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
+/// How much decoded RGBA one cache holds before it starts forgetting.
+///
+/// The decoded half is where the memory is: a 1320 × 2868 screenshot is 14.4 MiB
+/// of RGBA whatever its file compressed to, and a multi-locale project has one
+/// per locale per device per frame. Unbounded, that is hundreds of megabytes per
+/// renderer — and §3.3's export pool runs N renderers at once.
+///
+/// Sized from the largest filmstrip that can exist rather than from taste:
+/// §5.5 accepts at most [`MAX_FRAMES`] frames, and the widest store size is
+/// 2064 × 2752, so a whole preview is 217 MiB of RGBA. A default that could not
+/// hold one would re-decode a screenshot on every repaint, and a 5.7 Mpx decode
+/// is several times §3.2's whole 16.7 ms budget.
+///
+/// Hosts that know better set their own with [`AssetCache::set_budget`]: §3.3's
+/// export pool gives each of its N workers a share of a ceiling, and a worker
+/// rendering one frame at a time needs nothing like a filmstrip's worth.
+pub const DEFAULT_DECODED_BUDGET: usize = 256 * 1024 * 1024;
+
+/// The sizing above, checked by the compiler rather than by a test.
+///
+/// A test states the requirement; this one enforces it. Lowering the constant
+/// to save memory is exactly the plausible change that would put a decode back
+/// on the preview's hot path, and it should not build.
+const _: () = assert!(
+    DEFAULT_DECODED_BUDGET >= 2064usize * 2752 * 4 * marquee_scene::MAX_FRAMES,
+    "the default budget must hold a whole filmstrip at the largest store size"
+);
+
 /// A file as the host handed it over, with what its header said about colour.
 type Encoded = (Arc<[u8]>, ColorSpace);
 
@@ -113,18 +141,49 @@ pub struct AssetCache<S: AssetSource> {
     /// Encoded bytes and the space their header declared, retained so `pixels`
     /// can decode an id that `meta` already identified without asking the host
     /// for the file — or re-reading its profile — a second time.
+    ///
+    /// **Deliberately outside the budget**, which bounds the decoded half only.
+    /// A file is an order of magnitude smaller than what it decodes to — 2 MiB
+    /// against 22 — and in the browser these are the host registry's own `Arc`s
+    /// rather than a second copy.
+    ///
+    /// The case this accepts is the CLI, where `FsAssetSource` mints a fresh
+    /// `Arc` per read and this map is then the only copy: a 48-screenshot
+    /// project retains ~96 MiB for the life of the command. Native, bounded by
+    /// the project, and gone when the process exits — but it is a decision
+    /// rather than something free.
     encoded: RefCell<BTreeMap<AssetId, Encoded>>,
-    decoded: RefCell<BTreeMap<AssetId, Arc<Bitmap>>>,
+    decoded: RefCell<Decoded>,
+    budget: Cell<usize>,
 }
 
 impl<S: AssetSource> AssetCache<S> {
     pub fn new(source: S) -> Self {
+        Self::with_budget(source, DEFAULT_DECODED_BUDGET)
+    }
+
+    pub fn with_budget(source: S, budget: usize) -> Self {
         Self {
             source,
             by_ref: RefCell::new(BTreeMap::new()),
             encoded: RefCell::new(BTreeMap::new()),
-            decoded: RefCell::new(BTreeMap::new()),
+            decoded: RefCell::new(Decoded::default()),
+            budget: Cell::new(budget),
         }
+    }
+
+    /// Resizes the budget, forgetting whatever no longer fits.
+    ///
+    /// The host is the one that knows: a pool worker gets a share of a ceiling
+    /// the pool computed, and a single-instance host gets whatever it likes.
+    pub fn set_budget(&self, budget: usize) {
+        self.budget.set(budget);
+        self.decoded.borrow_mut().evict_to(budget);
+    }
+
+    /// Decoded bytes currently held. What the budget is measured against.
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded.borrow().bytes
     }
 
     /// Dimensions and colour space, from the file header. What layout calls.
@@ -176,7 +235,8 @@ impl<S: AssetSource> AssetCache<S> {
     /// A path is not content: the browser's Flow J drops a *different* file on
     /// a slot that already has one, and the memo would otherwise keep serving
     /// the previous screenshot's size and pixels. The decoded bitmaps stay —
-    /// they are keyed by content, so nothing about them went stale.
+    /// they are keyed by content, so nothing about them went stale, and the
+    /// budget is what eventually lets go of one nobody asks for any more.
     pub fn forget(&self, asset: &AssetRef) {
         self.by_ref.borrow_mut().remove(asset);
     }
@@ -186,9 +246,13 @@ impl<S: AssetSource> AssetCache<S> {
     /// The id must have come from `meta`; nothing else can produce one. An
     /// unknown id is a caller defect rather than a document problem, and is
     /// reported as such rather than panicking inside a render.
+    ///
+    /// A bitmap the budget has since forgotten is decoded again, identically —
+    /// decoding is deterministic, so what the cache holds changes how long a
+    /// render takes and never what it produces (constraint #3).
     pub fn pixels(&self, id: AssetId) -> Outcome<Arc<Bitmap>> {
-        if let Some(bitmap) = self.decoded.borrow().get(&id) {
-            return Outcome::ok(Arc::clone(bitmap));
+        if let Some(bitmap) = self.decoded.borrow_mut().hit(id) {
+            return Outcome::ok(bitmap);
         }
 
         let Some((bytes, space)) = self.encoded.borrow().get(&id).cloned() else {
@@ -210,8 +274,72 @@ impl<S: AssetSource> AssetCache<S> {
             }
         };
 
-        self.decoded.borrow_mut().insert(id, Arc::clone(&bitmap));
+        self.decoded.borrow_mut().insert(id, Arc::clone(&bitmap), self.budget.get());
         Outcome::ok(bitmap)
+    }
+}
+
+/// Decoded bitmaps under a byte budget, least-recently-used dropped first.
+///
+/// LRU rather than anything cleverer because the two access patterns are both
+/// friendly to it: an export touches each screenshot once and never returns, so
+/// eviction there is free; a preview repaints a small hot set, which is what the
+/// budget is sized to keep.
+///
+/// A caller holding an `Arc` from before an eviction keeps its bitmap — this
+/// bounds what the cache *retains*, not what a render in progress is using.
+#[derive(Default)]
+struct Decoded {
+    held: BTreeMap<AssetId, Held>,
+    bytes: usize,
+    /// Monotonic use counter. A wall clock would make eviction depend on how
+    /// fast the machine is, and this is only ever compared against itself.
+    clock: u64,
+}
+
+struct Held {
+    bitmap: Arc<Bitmap>,
+    used: u64,
+    bytes: usize,
+}
+
+impl Decoded {
+    /// The bitmap, marked as used just now.
+    fn hit(&mut self, id: AssetId) -> Option<Arc<Bitmap>> {
+        self.clock += 1;
+        let clock = self.clock;
+        let held = self.held.get_mut(&id)?;
+        held.used = clock;
+        Some(Arc::clone(&held.bitmap))
+    }
+
+    fn insert(&mut self, id: AssetId, bitmap: Arc<Bitmap>, budget: usize) {
+        let bytes = bitmap.rgba.len();
+        // Room made first, so the budget bounds the peak rather than trailing
+        // it. One bitmap larger than the whole budget is still kept: the
+        // alternative is decoding it again for every frame that names it.
+        self.evict_to(budget.saturating_sub(bytes));
+
+        self.clock += 1;
+        let replaced = self.held.insert(id, Held { bitmap, used: self.clock, bytes });
+        self.bytes = self.bytes - replaced.map_or(0, |held| held.bytes) + bytes;
+    }
+
+    /// Drops the least recently used until what is held fits `limit`.
+    ///
+    /// The scan is linear per eviction, over a map that holds tens of entries
+    /// at most — a heap here would be more code than the loop it replaces.
+    fn evict_to(&mut self, limit: usize) {
+        while self.bytes > limit {
+            let Some(oldest) =
+                self.held.iter().min_by_key(|(_, held)| held.used).map(|(id, _)| *id)
+            else {
+                return;
+            };
+            if let Some(dropped) = self.held.remove(&oldest) {
+                self.bytes -= dropped.bytes;
+            }
+        }
     }
 }
 
@@ -421,6 +549,24 @@ mod tests {
         }
     }
 
+    /// A distinct image per reference.
+    ///
+    /// The fixed source hands every path the same bytes, and identity here is
+    /// content — so eviction would have exactly one entry to choose between.
+    /// Sizes differ so the encodings, and therefore the ids, do too.
+    struct VariedSource {
+        by_path: BTreeMap<String, Arc<[u8]>>,
+    }
+
+    impl AssetSource for VariedSource {
+        fn bytes(&self, asset: &AssetRef) -> Outcome<Arc<[u8]>> {
+            match self.by_path.get(asset.as_str()) {
+                Some(bytes) => Outcome::ok(Arc::clone(bytes)),
+                None => Outcome::failed(Vec::new()),
+            }
+        }
+    }
+
     struct AbsentSource;
 
     impl AssetSource for AbsentSource {
@@ -435,6 +581,29 @@ mod tests {
 
     fn cache(width: u32, height: u32) -> AssetCache<FixedSource> {
         AssetCache::new(FixedSource { bytes: png(width, height), reads: std::cell::Cell::new(0) })
+    }
+
+    /// `count` screenshots, each 100 × (100 + i) — ~40 KB of RGBA apiece.
+    fn budgeted(count: u32, budget: usize) -> AssetCache<VariedSource> {
+        let by_path = (0..count)
+            .map(|index| (shot(index).as_str().to_owned(), png(100, 100 + index)))
+            .collect();
+        AssetCache::with_budget(VariedSource { by_path }, budget)
+    }
+
+    fn shot(index: u32) -> AssetRef {
+        AssetRef::new(format!("shots/en-US/{index}.png")).unwrap()
+    }
+
+    /// Reads and decodes one, the way a render does.
+    fn drawn(cache: &AssetCache<VariedSource>, index: u32) -> Arc<Bitmap> {
+        let meta = cache.meta(&shot(index)).output.expect("the fixture decodes");
+        cache.pixels(meta.id).output.expect("the fixture decodes")
+    }
+
+    fn holds(cache: &AssetCache<VariedSource>, index: u32) -> bool {
+        let meta = cache.meta(&shot(index)).output.expect("the fixture decodes");
+        cache.decoded.borrow().held.contains_key(&meta.id)
     }
 
     #[test]
@@ -467,6 +636,89 @@ mod tests {
         cache.meta(&asset());
 
         assert_eq!(cache.source.reads.get(), 2);
+    }
+
+    /// The budget is about the decoded half. §3.3 runs N of these at once, and
+    /// unbounded it is hundreds of megabytes each.
+    #[test]
+    fn everything_decoded_is_kept_while_it_fits() {
+        let cache = budgeted(3, 1024 * 1024);
+
+        for index in 0..3 {
+            drawn(&cache, index);
+        }
+
+        assert_eq!(cache.decoded_bytes(), 40_000 + 40_400 + 40_800);
+    }
+
+    #[test]
+    fn decoding_past_the_budget_drops_the_least_recently_used() {
+        let cache = budgeted(3, 100_000);
+
+        drawn(&cache, 0);
+        drawn(&cache, 1);
+        drawn(&cache, 2);
+
+        assert!(!holds(&cache, 0), "the oldest use is what goes");
+        assert!(holds(&cache, 1) && holds(&cache, 2));
+        assert!(cache.decoded_bytes() <= 100_000);
+    }
+
+    /// Least-recently-*used*, not first-in. A preview repaints the same small
+    /// hot set, and a queue would evict exactly the frames on screen.
+    #[test]
+    fn using_a_bitmap_again_saves_it_from_the_next_eviction() {
+        let cache = budgeted(3, 100_000);
+
+        drawn(&cache, 0);
+        drawn(&cache, 1);
+        drawn(&cache, 0);
+        drawn(&cache, 2);
+
+        assert!(holds(&cache, 0), "it was the most recently used");
+        assert!(!holds(&cache, 1));
+    }
+
+    /// Constraint #3: what the cache holds changes how long a render takes and
+    /// never what it produces.
+    #[test]
+    fn a_bitmap_the_budget_forgot_decodes_to_the_same_pixels() {
+        let cache = budgeted(3, 100_000);
+        let before = drawn(&cache, 0);
+
+        drawn(&cache, 1);
+        drawn(&cache, 2);
+        let after = drawn(&cache, 0);
+
+        assert!(!Arc::ptr_eq(&before, &after), "this proves nothing unless it was evicted");
+        assert_eq!(before, after);
+    }
+
+    /// The host is the one that knows: a pool worker gets a share of a ceiling
+    /// the pool computed, and it may be told after it has already decoded.
+    #[test]
+    fn lowering_the_budget_forgets_down_to_it_at_once() {
+        let cache = budgeted(3, 1024 * 1024);
+        for index in 0..3 {
+            drawn(&cache, index);
+        }
+
+        cache.set_budget(50_000);
+
+        assert!(cache.decoded_bytes() <= 50_000);
+        assert!(holds(&cache, 2), "the newest use survives");
+    }
+
+    /// Refusing to hold it would mean decoding it again for every frame that
+    /// names it, which is worse than briefly exceeding the budget.
+    #[test]
+    fn one_bitmap_larger_than_the_whole_budget_is_still_kept() {
+        let cache = budgeted(1, 1_000);
+
+        drawn(&cache, 0);
+
+        assert!(holds(&cache, 0));
+        assert_eq!(cache.decoded_bytes(), 40_000);
     }
 
     #[test]

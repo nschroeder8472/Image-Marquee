@@ -11,6 +11,11 @@
  * This file is a switchboard. It holds no rules: every decision about what to
  * render, what a diagnostic means, and what a missing surface implies belongs
  * to the WASM session it wraps.
+ *
+ * Since Phase 5 the export pool spawns its own instances of this same module —
+ * §3.3 keeps the *preview* worker dedicated, not the file. A pool worker is
+ * never sent an `init`, because `renderExport` answers with PNG bytes and needs
+ * no canvas at all.
  */
 
 import init, { MarqueeSession } from '../lib/wasm/marquee_wasm';
@@ -72,6 +77,10 @@ function apply(session: MarqueeSession, message: ToWorker): void {
 
     case 'putStrings':
       session.put_strings(message.locale, message.table);
+      return;
+
+    case 'setAssetBudget':
+      session.set_asset_budget(message.bytes);
       return;
 
     case 'resizeSurface':

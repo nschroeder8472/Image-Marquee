@@ -8,6 +8,7 @@ use marquee_render::ports::FontProvider;
 use marquee_scene::{DeviceCatalog, ScenePath};
 
 use crate::cli::FontsCommand;
+use crate::fonts::{Https, Provisioned, SubsetIndex, provision};
 use crate::fs::fonts::FONTS_DIR;
 use crate::pipeline::Session;
 use crate::report::{self, Exit};
@@ -98,7 +99,7 @@ pub fn devices(catalog: &DeviceCatalog) -> Exit {
 pub fn fonts(session: &Session, command: &FontsCommand) -> Exit {
     match command {
         FontsCommand::List => list(session),
-        FontsCommand::Add { subset } => add(subset),
+        FontsCommand::Add { subset } => add(session, subset),
         FontsCommand::Coverage { scene } => coverage(session, scene),
     }
 }
@@ -115,20 +116,38 @@ fn list(session: &Session) -> Exit {
     Exit::Clean
 }
 
-/// §13.3 is unresolved — whether Noto subsets are fetched on demand, vendored,
-/// or user-supplied is an open question, and answering it by quietly adding an
-/// HTTP client to a local-first tool would be answering it by accident.
+/// §13.3, answered: the subset is fetched from a pinned release, verified
+/// against the hash the index records, and written into the project's `fonts/`.
 ///
-/// So this explains the manual step and exits non-zero, which is honest and
-/// scriptable. When §13.3 lands, this function is what changes.
-fn add(subset: &str) -> Exit {
-    eprintln!("error: `fonts add` cannot fetch fonts in this build");
-    eprintln!("  -> download the {subset} family and put its .ttf files in {FONTS_DIR}/");
-    eprintln!("  -> fonts live in the project so every machine renders identically (§6.3)");
-    eprintln!("  -> automatic fetching is open question §13.3");
-    // `Failed`, not `Rejected`: the document is fine, the command is not
-    // implemented, and the two mean different things to a script.
-    Exit::Failed
+/// The face lands in the project rather than in a shared cache on purpose —
+/// §6.3's point is that every machine rendering this document sees the same
+/// faces, and a per-user cache is exactly the ambient state that breaks.
+fn add(session: &Session, subset: &str) -> Exit {
+    let index = SubsetIndex::bundled();
+    let Some(wanted) = index.get(subset) else {
+        eprintln!("error: '{subset}' is not a subset this build knows");
+        eprintln!("  -> available:");
+        for known in index.all() {
+            eprintln!("     {:<18} {}", known.name, known.covers);
+        }
+        return Exit::Failed;
+    };
+
+    match provision(&session.root, wanted, &Https).into_result() {
+        Ok(Provisioned::AlreadyPresent) => {
+            println!("{} is already in {FONTS_DIR}/ and matches its recorded hash", wanted.file);
+            Exit::Clean
+        }
+        Ok(Provisioned::Fetched { bytes }) => {
+            println!("{} -> {FONTS_DIR}/{} ({bytes} bytes)", wanted.name, wanted.file);
+            println!("  -> commit it with the project: §6.3's fonts travel with the document");
+            Exit::Clean
+        }
+        Err(diagnostics) => {
+            report::print(&diagnostics);
+            Exit::Failed
+        }
+    }
 }
 
 /// §6.4's coverage check on its own, without the rest of validation.
@@ -224,9 +243,29 @@ mod tests {
         assert!(String::from_utf8_lossy(&kept).contains("mine"), "authored work is not scaffolding");
     }
 
+    /// The verb no longer refuses on principle (§13.3 is answered), so what is
+    /// left to check without a socket is that an unknown name is rejected
+    /// before anything is opened.
     #[test]
-    fn fonts_add_refuses_rather_than_reaching_the_network() {
-        assert_eq!(add("noto-sans-jp"), Exit::Failed, "the command is missing, not the document");
+    fn fonts_add_rejects_a_subset_it_has_never_heard_of() {
+        let project = Project::new("fonts-add-unknown");
+        let session = Session::open(project.path());
+
+        let exit = add(&session, "noto-sans-klingon");
+
+        assert_eq!(exit, Exit::Failed);
+        assert!(
+            !project.path().join(FONTS_DIR).exists(),
+            "a name that is not in the index must not create anything"
+        );
+    }
+
+    #[test]
+    fn the_subset_section_6_4_tells_people_to_add_is_in_the_index() {
+        assert!(
+            SubsetIndex::bundled().get("noto-sans-jp").is_some(),
+            "§6.4's hint has to lead somewhere"
+        );
     }
 
     #[test]

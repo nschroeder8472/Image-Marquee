@@ -15,3 +15,11 @@ export type {
   WorkerLike,
 } from './session';
 export type { ExportRequest, FromWorker, PreviewRequest, ToWorker } from './protocol';
+export { collectUploads, createExportPool } from './pool';
+export type {
+  AssetUpload,
+  ExportPool,
+  ExportPoolOptions,
+  ExportResult,
+  ExportTarget,
+} from './pool';

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { AssetEntry, ProjectBridge, ProjectInfo, SceneChanged } from '../bridge';
-import type { RenderSession } from '../render';
+import type { ExportPool, RenderSession } from '../render';
 import { createSceneStore } from '../scene';
 import type { Diagnostic, DeviceSpec, Scene } from '../scene/generated';
 import { Editor, PREVIEW_SCALE, frameOf } from './editor.svelte';
@@ -59,6 +59,24 @@ function fakeSession() {
   return { session, watchers };
 }
 
+/**
+ * An export pool that answers whatever the test tells it to.
+ *
+ * Injected rather than left to the real factory: without it every export test
+ * would reach for a `Worker` that does not exist here, take the sequential
+ * fallback, and quietly stop testing the path the editor actually uses.
+ */
+function fakePool() {
+  return {
+    warm: vi.fn(async () => {}),
+    run: vi.fn<ExportPool['run']>(async () => ({ written: 0, diagnostics: [] })),
+    cancel: vi.fn(),
+    size: 2,
+    // Writable so a test can put it in the state the fallback path leaves it in.
+    sizing: { workers: 2, perWorker: 1024, ceiling: 4096, measured: false, automatic: true },
+  } satisfies ExportPool;
+}
+
 function fakeBridge(overrides: Partial<ProjectBridge> = {}) {
   const watchers: ((change: SceneChanged) => void)[] = [];
   const bridge: ProjectBridge = {
@@ -97,8 +115,9 @@ function editorOf(scene = sceneOf('one', 'two'), overrides: Partial<ProjectBridg
   const store = createSceneStore(scene, REVISION);
   const { session } = fakeSession();
   const { bridge, watchers } = fakeBridge(overrides);
-  const editor = new Editor({ project, store, bridge, session });
-  return { editor, store, session, bridge, externalEdit: watchers[0]! };
+  const pool = fakePool();
+  const editor = new Editor({ project, store, bridge, session, createPool: () => pool });
+  return { editor, store, session, bridge, pool, externalEdit: watchers[0]! };
 }
 
 /** A canvas stand-in — the session is faked, so nothing is transferred. */
@@ -391,8 +410,8 @@ describe('the file changing underneath', () => {
 
 describe('exporting', () => {
   it('reports progress while it runs and stops afterwards', async () => {
-    const { editor, session } = editorOf();
-    session.exportAll.mockImplementation(async (_request, onProgress) => {
+    const { editor, pool } = editorOf();
+    pool.run.mockImplementation(async (_request, onProgress) => {
       onProgress?.({ device: 'iphone-6.9', frame: 1, total: 2 });
       return { written: 2, diagnostics: [] };
     });
@@ -410,12 +429,90 @@ describe('exporting', () => {
       code: { code: 'missing-asset' },
       message: 'not uploaded',
     };
-    const { editor, session } = editorOf();
-    session.exportAll.mockResolvedValue({ written: 0, diagnostics: [complaint] });
+    const { editor, pool } = editorOf();
+    pool.run.mockResolvedValue({ written: 0, diagnostics: [complaint] });
 
     await editor.exportAll();
 
     expect(editor.lastExport?.diagnostics).toEqual([complaint]);
+  });
+
+  /**
+   * §11's point: a launch is every locale, and the browser was exporting one.
+   * The pool is warmed once and reused — the faces and screenshots a worker
+   * holds do not change between one locale's matrix and the next.
+   */
+  it('runs a matrix for every locale the document declares', async () => {
+    const scene = { ...sceneOf('one'), output: { devices: ['iphone-6.9'], locales: ['en-US', 'ja-JP'] } };
+    const { editor, pool } = editorOf(scene as Scene);
+    pool.run.mockResolvedValue({ written: 1, diagnostics: [] });
+
+    await editor.exportAll();
+
+    expect(pool.warm).toHaveBeenCalledTimes(1);
+    expect(pool.run.mock.calls.map(([request]) => request.locale)).toEqual(['en-US', 'ja-JP']);
+    expect(editor.lastExport?.written).toBe(2);
+  });
+
+  /** Counted across the whole export: a bar that restarts is not progress. */
+  it('counts progress across every locale rather than restarting', async () => {
+    const scene = { ...sceneOf('one'), output: { devices: ['iphone-6.9'], locales: ['en-US', 'ja-JP'] } };
+    const { editor, pool } = editorOf(scene as Scene);
+    const seen: number[] = [];
+    pool.run.mockImplementation(async (_request, onProgress) => {
+      onProgress?.({ device: 'iphone-6.9', frame: 0, total: 1 });
+      seen.push(editor.exporting?.frame ?? -1);
+      return { written: 1, diagnostics: [] };
+    });
+
+    await editor.exportAll();
+
+    expect(seen).toEqual([0, 1]);
+  });
+
+  /** N warmed WASM instances holding a full font set are not kept idle. */
+  it('terminates the pool when the export is over', async () => {
+    const { editor, pool } = editorOf();
+
+    await editor.exportAll();
+
+    expect(pool.cancel).toHaveBeenCalled();
+  });
+
+  /**
+   * §3.3's pool is the fast path, not the only one. Phase 2's sequential export
+   * stays in the codebase for a browser that will not give us workers — and the
+   * substitution is announced, because an export that quietly takes eight times
+   * as long is a bug report nobody can write.
+   */
+  it('falls back to the sequential path, audibly, when no worker will start', async () => {
+    const { editor, session, pool } = editorOf();
+    pool.warm.mockRejectedValue(new Error('Worker is not defined'));
+    session.exportAll.mockResolvedValue({ written: 2, diagnostics: [] });
+
+    await editor.exportAll();
+
+    expect(session.exportAll).toHaveBeenCalledTimes(1);
+    expect(editor.lastExport?.written).toBe(2);
+    expect(editor.hostErrors[0]?.message).toContain('Worker is not defined');
+  });
+
+  /**
+   * A pool that spawned nothing did not run the export — the sequential path
+   * did. A note describing four workers beside it would be believed, and a
+   * number in an error message that nobody can check is worse than none.
+   */
+  it('says nothing about a pool that never started', async () => {
+    const { editor, session, pool } = editorOf();
+    pool.sizing = { workers: 0, perWorker: 1024, ceiling: 4096, measured: false, automatic: true };
+    pool.warm.mockRejectedValue(new Error('Worker is not defined'));
+    session.exportAll.mockRejectedValue(new Error('the preview worker stopped'));
+
+    await editor.exportAll();
+
+    const reported = editor.hostErrors.map((error) => error.message).join(' ');
+    expect(reported).toContain('stopped');
+    expect(reported).not.toContain('workers');
   });
 
   /**
@@ -430,8 +527,8 @@ describe('exporting', () => {
       code: { code: 'missing-asset' },
       message: 'not uploaded',
     };
-    const { editor, session } = editorOf();
-    session.exportAll.mockResolvedValue({ written: 0, diagnostics: [complaint] });
+    const { editor, session, pool } = editorOf();
+    pool.run.mockResolvedValue({ written: 0, diagnostics: [complaint] });
     await editor.exportAll();
 
     session.onDiagnostics.mock.calls[0]?.[0]?.([]);
@@ -441,13 +538,28 @@ describe('exporting', () => {
   });
 
   it('reports a failed export rather than looking busy forever', async () => {
-    const { editor, session } = editorOf();
-    session.exportAll.mockRejectedValue(new Error('the preview worker stopped'));
+    const { editor, pool } = editorOf();
+    pool.run.mockRejectedValue(new Error('every export worker stopped'));
 
     await editor.exportAll();
 
     expect(editor.exporting).toBeUndefined();
     expect(editor.hostErrors[0]?.message).toContain('stopped');
+  });
+
+  /**
+   * An export that ran out of memory looks exactly like one that failed for any
+   * other reason. The sizing is what tells them apart, and it is the one thing
+   * a bug report cannot reconstruct afterwards.
+   */
+  it('carries what the pool decided into the failure it reports', async () => {
+    const { editor, pool } = editorOf();
+    pool.run.mockRejectedValue(new Error('every export worker stopped'));
+
+    await editor.exportAll();
+
+    expect(editor.hostErrors[0]?.message).toContain('2 workers');
+    expect(editor.hostErrors[0]?.message).toContain('device memory assumed');
   });
 });
 

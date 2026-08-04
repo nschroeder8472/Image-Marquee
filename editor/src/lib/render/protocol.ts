@@ -40,6 +40,15 @@ export type ToWorker =
   | { t: 'putAsset'; path: string; hash: string; bytes: ArrayBuffer }
   | { t: 'mapAsset'; path: string; hash: string }
   | { t: 'putStrings'; locale: string; table: string }
+  /**
+   * How much decoded RGBA this instance may retain.
+   *
+   * The host sets it because the host is the one that knows how many instances
+   * there are — §3.3's pool divides a ceiling among N workers, and a screenshot
+   * decodes to ~15 MiB whatever its file compressed to. Sent before any render,
+   * and never after: it changes what is *kept*, not what is produced.
+   */
+  | { t: 'setAssetBudget'; bytes: number }
   | { t: 'resizeSurface'; surfaceId: number; w: number; h: number }
   | { t: 'releaseSurface'; surfaceId: number }
   | { t: 'renderPreview'; req: PreviewRequest }

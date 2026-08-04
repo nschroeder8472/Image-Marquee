@@ -10,6 +10,7 @@
 //! preview (§3.2) is the same code path as an export and cannot drift from it.
 
 mod blur;
+mod emoji;
 mod glyphs;
 mod paint;
 mod path;
@@ -796,11 +797,15 @@ mod tests {
         assert!(pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0), "the glyph drew nothing");
     }
 
-    /// §13.2 is open, and this is the branch waiting on it. The contract until
-    /// then is that a colour run reports rather than silently differing from
-    /// the document.
+    /// §13.2 chose COLR, so SVG-in-OpenType is the mechanism still waiting on a
+    /// renderer. The contract for it is unchanged: report rather than silently
+    /// differ from the document.
+    ///
+    /// This test used to name `Colr`, which now draws — and that is the point of
+    /// having split the two. Reported together, this assertion would have gone
+    /// on passing for a mechanism nobody had implemented.
     #[test]
-    fn a_colour_glyph_run_is_reported_as_unsupported() {
+    fn a_colour_glyph_run_this_build_cannot_draw_is_reported_as_unsupported() {
         let mut fonts = FontSet::default();
         let font = fonts.add_face(test_fonts::sans(), 0).output.expect("loads");
         let run = GlyphRun {
@@ -816,7 +821,7 @@ mod tests {
                     letter_spacing: 0.0,
                 })
                 .glyphs,
-            color: GlyphColor::Colr,
+            color: GlyphColor::Svg,
             stroke: None,
         };
 
@@ -828,6 +833,224 @@ mod tests {
             DiagnosticCode::UnsupportedFeature { feature } if feature.contains("colour glyphs")
         )));
         assert!(outcome.output.is_some(), "constraint #13: it still renders");
+    }
+
+    /// §6.1's own example caption, and the criterion capability 2 is written
+    /// against: the lock arrives in colour, not as an outline and not as a box.
+    #[test]
+    fn an_emoji_from_the_bundled_face_renders_in_colour() {
+        let mut fonts = FontSet::default();
+        let font = fonts.add_face(crate::bundled::NOTO_COLOR_EMOJI.into(), 0).output.expect("loads");
+        let shaped = fonts.shape(&crate::fonts::TextRun {
+            text: "🔒".into(),
+            font,
+            size_px: 32.0,
+            letter_spacing: 0.0,
+        });
+        let run = GlyphRun {
+            font,
+            size_px: 32.0,
+            origin: Point { x: 4.0, y: 34.0 },
+            bounds: Rect::new(4.0, 4.0, 32.0, 32.0),
+            glyphs: shaped.glyphs,
+            color: GlyphColor::Colr(IrPaint::Solid(WHITE)),
+            stroke: None,
+        };
+
+        let outcome =
+            render(&frame(vec![DrawOp::Glyphs(run)]), 1.0, &fonts, &AssetCache::new(NoAssets));
+        let pixmap = outcome.output.expect("renders");
+
+        // Colour means channels that disagree. A monochrome fallback — the flat
+        // black this used to draw — is grey everywhere, so this is the one
+        // assertion that separates drawn-in-colour from drawn-at-all.
+        let coloured = pixmap
+            .pixels()
+            .iter()
+            .filter(|pixel| pixel.alpha() > 0)
+            .any(|pixel| pixel.red() != pixel.green() || pixel.green() != pixel.blue());
+
+        assert!(coloured, "every pixel is grey — the glyph was drawn as an outline, not painted");
+    }
+
+    /// Regression: 🔥's flame is a gradient wrapped in a `PaintTransform`, and
+    /// that transform belongs to the *paint*, not to the outline `PaintGlyph`
+    /// supplied above it. Applying it to the geometry as well mirrored the
+    /// outline about x=0 and drew the glyph off the canvas — no ink, no
+    /// diagnostic, and every other emoji in the face still fine.
+    #[test]
+    fn a_colour_glyph_whose_paint_sits_under_a_transform_still_lands_on_the_glyph() {
+        let mut fonts = FontSet::default();
+        let font = fonts.add_face(crate::bundled::NOTO_COLOR_EMOJI.into(), 0).output.expect("loads");
+        let run = GlyphRun {
+            font,
+            size_px: 32.0,
+            origin: Point { x: 4.0, y: 34.0 },
+            bounds: Rect::new(4.0, 4.0, 32.0, 32.0),
+            glyphs: fonts
+                .shape(&crate::fonts::TextRun {
+                    text: "🔥".into(),
+                    font,
+                    size_px: 32.0,
+                    letter_spacing: 0.0,
+                })
+                .glyphs,
+            color: GlyphColor::Colr(IrPaint::Solid(WHITE)),
+            stroke: None,
+        };
+
+        let outcome =
+            render(&frame(vec![DrawOp::Glyphs(run)]), 1.0, &fonts, &AssetCache::new(NoAssets));
+        let pixmap = outcome.output.expect("renders");
+
+        // Against the same glyph drawn without its graph's transforms: the bug
+        // did not shrink the flame, it moved it off the canvas, so the honest
+        // comparison is with a glyph of the same face that never had the
+        // problem rather than with a number picked to pass.
+        let reference = {
+            let plain = GlyphRun {
+                font,
+                size_px: 32.0,
+                origin: Point { x: 4.0, y: 34.0 },
+                bounds: Rect::new(4.0, 4.0, 32.0, 32.0),
+                glyphs: fonts
+                    .shape(&crate::fonts::TextRun {
+                        text: "⭐".into(),
+                        font,
+                        size_px: 32.0,
+                        letter_spacing: 0.0,
+                    })
+                    .glyphs,
+                color: GlyphColor::Colr(IrPaint::Solid(WHITE)),
+                stroke: None,
+            };
+            render(&frame(vec![DrawOp::Glyphs(plain)]), 1.0, &fonts, &AssetCache::new(NoAssets))
+                .output
+                .expect("renders")
+                .pixels()
+                .iter()
+                .filter(|pixel| pixel.alpha() > 0)
+                .count()
+        };
+
+        let inked = pixmap.pixels().iter().filter(|pixel| pixel.alpha() > 0).count();
+        assert!(
+            inked > reference / 2,
+            "the flame drew {inked} pixels against a comparable glyph's {reference} — it is off the canvas again"
+        );
+    }
+
+    /// A colour face is not colour everywhere: every glyph it has no COLR
+    /// entry for is drawn from its outline, and those glyphs are the block's
+    /// text. Inking them black regardless of `caption.color` put white-on-dark
+    /// text — §6.1's own combination — one step from invisible, and constraint
+    /// #8 says a declared property has to be effective.
+    ///
+    /// Driven with a Latin face marked as a colour run, which is the shape of
+    /// a COLRv1 *text* face: every glyph reaches the fallback.
+    #[test]
+    fn the_plain_glyphs_of_a_colour_run_take_the_blocks_own_paint() {
+        let mut fonts = FontSet::default();
+        let font = fonts.add_face(test_fonts::sans(), 0).output.expect("loads");
+        let run = GlyphRun {
+            font,
+            size_px: 32.0,
+            origin: Point { x: 4.0, y: 32.0 },
+            bounds: Rect::new(4.0, 4.0, 32.0, 32.0),
+            glyphs: fonts
+                .shape(&crate::fonts::TextRun {
+                    text: "H".into(),
+                    font,
+                    size_px: 32.0,
+                    letter_spacing: 0.0,
+                })
+                .glyphs,
+            color: GlyphColor::Colr(IrPaint::Solid(WHITE)),
+            stroke: None,
+        };
+
+        let outcome =
+            render(&frame(vec![DrawOp::Glyphs(run)]), 1.0, &fonts, &AssetCache::new(NoAssets));
+        let pixmap = outcome.output.expect("renders");
+
+        let inked: Vec<_> = pixmap.pixels().iter().filter(|pixel| pixel.alpha() > 0).collect();
+        assert!(!inked.is_empty(), "the glyph is drawn from its outline");
+        assert!(
+            inked.iter().any(|pixel| pixel.red() > 200 && pixel.blue() > 200),
+            "the block declared white and the fallback used to ink black"
+        );
+    }
+
+    /// §8.3's stroke is a property of the block, so it reaches the emoji too —
+    /// and cannot be honoured there, because a COLR base glyph has no outline
+    /// of its own to stroke. Output differing from the document has to say so
+    /// rather than look like a stroke the author forgot to ask for.
+    #[test]
+    fn a_stroke_over_a_colour_glyph_reports_what_it_could_not_reach() {
+        let mut fonts = FontSet::default();
+        let font = fonts.add_face(crate::bundled::NOTO_COLOR_EMOJI.into(), 0).output.expect("loads");
+        let run = GlyphRun {
+            font,
+            size_px: 32.0,
+            origin: Point { x: 4.0, y: 34.0 },
+            bounds: Rect::new(4.0, 4.0, 32.0, 32.0),
+            glyphs: fonts
+                .shape(&crate::fonts::TextRun {
+                    text: "\u{1F512}".into(),
+                    font,
+                    size_px: 32.0,
+                    letter_spacing: 0.0,
+                })
+                .glyphs,
+            color: GlyphColor::Colr(IrPaint::Solid(WHITE)),
+            stroke: Some(GlyphStroke { width: 2.0, color: WHITE }),
+        };
+
+        let outcome =
+            render(&frame(vec![DrawOp::Glyphs(run)]), 1.0, &fonts, &AssetCache::new(NoAssets));
+
+        assert!(
+            outcome.diagnostics.iter().any(|diagnostic| matches!(
+                &diagnostic.code,
+                DiagnosticCode::UnsupportedFeature { feature } if feature.contains("stroke")
+            )),
+            "the stroke silently did nothing: {:?}",
+            outcome.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_colour_face_needs_no_diagnostic_to_draw_its_emoji() {
+        let mut fonts = FontSet::default();
+        let font = fonts.add_face(crate::bundled::NOTO_COLOR_EMOJI.into(), 0).output.expect("loads");
+        let run = GlyphRun {
+            font,
+            size_px: 32.0,
+            origin: Point { x: 4.0, y: 34.0 },
+            bounds: Rect::new(4.0, 4.0, 32.0, 32.0),
+            glyphs: fonts
+                .shape(&crate::fonts::TextRun {
+                    text: "🔒".into(),
+                    font,
+                    size_px: 32.0,
+                    letter_spacing: 0.0,
+                })
+                .glyphs,
+            color: GlyphColor::Colr(IrPaint::Solid(WHITE)),
+            stroke: None,
+        };
+
+        let outcome =
+            render(&frame(vec![DrawOp::Glyphs(run)]), 1.0, &fonts, &AssetCache::new(NoAssets));
+
+        assert!(
+            !outcome.diagnostics.iter().any(|diagnostic| matches!(
+                &diagnostic.code,
+                DiagnosticCode::UnsupportedFeature { .. }
+            )),
+            "nothing about this glyph is unimplemented: {:?}",
+            outcome.diagnostics
+        );
     }
 
     /// The case that made the branch above look tested when it was not: a
@@ -1027,3 +1250,4 @@ mod tests {
         assert_eq!(alpha(&pixmap, 30, 30), 0, "outside it");
     }
 }
+

@@ -40,6 +40,24 @@ const FACE_EXTENSIONS: [&str; 4] = ["ttf", "otf", "ttc", "otc"];
 /// carry one on Windows, and nothing else in the product produces an id.
 pub const BUNDLED_FACE_ID: &str = "bundled:noto-sans-regular";
 
+/// The colour emoji face §6.3 requires to be present rather than provisioned.
+/// A caption's emoji is the one absence that degrades without saying so.
+pub const BUNDLED_EMOJI_ID: &str = "bundled:noto-color-emoji";
+
+/// Every face compiled into this binary, in load order.
+///
+/// One table, because `sources` advertises these ids and `GET /api/fonts/{id}`
+/// has to answer for each of them — a face listed by one and unknown to the
+/// other is a face the browser renders without and never says so. Adding a
+/// third bundled face is an edit here and nowhere else.
+pub const BUNDLED_FACES: [(&str, &[u8]); 2] =
+    [(BUNDLED_FACE_ID, bundled::NOTO_SANS), (BUNDLED_EMOJI_ID, bundled::NOTO_COLOR_EMOJI)];
+
+/// The compiled-in bytes behind a face id, if it names one.
+pub fn bundled_face(face_id: &str) -> Option<&'static [u8]> {
+    BUNDLED_FACES.iter().find(|(id, _)| *id == face_id).map(|(_, bytes)| *bytes)
+}
+
 /// One face this host can supply, with the name it answers to.
 pub struct FaceSource {
     pub id: String,
@@ -61,8 +79,10 @@ impl FsFontProvider {
     /// once per invocation, and a cache would be one more thing that can be
     /// stale when someone drops a file into `fonts/`.
     pub fn sources(&self) -> (Vec<FaceSource>, Vec<Diagnostic>) {
-        let mut faces =
-            vec![FaceSource { id: BUNDLED_FACE_ID.to_owned(), bytes: Arc::from(bundled::NOTO_SANS) }];
+        let mut faces: Vec<FaceSource> = BUNDLED_FACES
+            .iter()
+            .map(|(id, bytes)| FaceSource { id: (*id).to_owned(), bytes: Arc::from(*bytes) })
+            .collect();
         let mut diagnostics = Vec::new();
 
         // Through the choke point even though the name is a constant: a
@@ -196,7 +216,7 @@ mod tests {
         project.write("fonts/Extra.ttf", marquee_render::bundled::NOTO_SANS);
         let provider = FsFontProvider::new(project.path());
 
-        assert_eq!(provider.available().len(), 2, "bundled plus the project's own");
+        assert_eq!(provider.available().len(), 3, "the two bundled faces plus the project's own");
     }
 
     #[test]
@@ -220,7 +240,7 @@ mod tests {
 
         let listed = provider.available();
 
-        assert_eq!(listed.len(), 1, "only the bundled face survives");
+        assert_eq!(listed.len(), 2, "only the bundled faces survive");
         assert!(!provider.load(&FontRequest::default()).diagnostics.is_empty(), "and it is reported");
     }
 
@@ -261,14 +281,35 @@ mod tests {
 
     #[test]
     fn an_emoji_family_that_is_not_installed_is_reported() {
+        // Not "Noto Color Emoji": §6.3's face is bundled now, so naming it here
+        // would test the opposite of what this asserts. Any other colour face a
+        // document might ask for still has to be supplied.
         let project = Project::new("fonts-emoji");
+        let provider = FsFontProvider::new(project.path());
+        let request =
+            FontRequest { emoji: Some(family("Apple Color Emoji")), ..FontRequest::default() };
+
+        let outcome = provider.load(&request);
+
+        assert!(outcome.diagnostics.iter().any(|d| d.message.contains("emoji face")));
+    }
+
+    #[test]
+    fn the_emoji_face_of_section_6_3_needs_no_provisioning() {
+        // The point of bundling it: a project with an empty `fonts/` still
+        // renders a caption's emoji rather than reporting and drawing outlines.
+        let project = Project::new("fonts-emoji-bundled");
         let provider = FsFontProvider::new(project.path());
         let request =
             FontRequest { emoji: Some(family("Noto Color Emoji")), ..FontRequest::default() };
 
         let outcome = provider.load(&request);
 
-        assert!(outcome.diagnostics.iter().any(|d| d.message.contains("emoji face")));
+        assert!(
+            !outcome.diagnostics.iter().any(|d| d.message.contains("emoji face")),
+            "the bundled emoji face is always present: {:?}",
+            outcome.diagnostics
+        );
     }
 
     #[test]

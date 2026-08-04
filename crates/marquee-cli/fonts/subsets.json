@@ -1,0 +1,58 @@
+[
+  {
+    "name": "noto-sans-jp",
+    "file": "NotoSansJP.ttf",
+    "covers": "Japanese — hiragana, katakana, kanji",
+    "url": "https://raw.githubusercontent.com/google/fonts/2796410152d4f9524b68ed46e69c1b60f8e0f7c3/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf",
+    "blake3": "682778d7e9fcb39c7414c3002397990e8886223e97f7d639a16ddb582bce4947",
+    "bytes": 9589900
+  },
+  {
+    "name": "noto-sans-kr",
+    "file": "NotoSansKR.ttf",
+    "covers": "Korean — hangul",
+    "url": "https://raw.githubusercontent.com/google/fonts/2796410152d4f9524b68ed46e69c1b60f8e0f7c3/ofl/notosanskr/NotoSansKR%5Bwght%5D.ttf",
+    "blake3": "2480ed5e6b8613579c456d032363e97aa04fa52fcc461b1f8b19c6fe51840d9f",
+    "bytes": 10414588
+  },
+  {
+    "name": "noto-sans-sc",
+    "file": "NotoSansSC.ttf",
+    "covers": "Simplified Chinese",
+    "url": "https://raw.githubusercontent.com/google/fonts/2796410152d4f9524b68ed46e69c1b60f8e0f7c3/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+    "blake3": "e6849d733d3ca9a2abb79cbc72f4e51784d77a1470f5bd7285f351307d87a45c",
+    "bytes": 17772300
+  },
+  {
+    "name": "noto-sans-tc",
+    "file": "NotoSansTC.ttf",
+    "covers": "Traditional Chinese",
+    "url": "https://raw.githubusercontent.com/google/fonts/2796410152d4f9524b68ed46e69c1b60f8e0f7c3/ofl/notosanstc/NotoSansTC%5Bwght%5D.ttf",
+    "blake3": "339b4403e95f4f492168501fd3a77d0128f7cb97b80f373a116ef8a8c52cb437",
+    "bytes": 11941968
+  },
+  {
+    "name": "noto-serif",
+    "file": "NotoSerif.ttf",
+    "covers": "Latin serif — §6.3's serif of the bundled set",
+    "url": "https://raw.githubusercontent.com/google/fonts/2796410152d4f9524b68ed46e69c1b60f8e0f7c3/ofl/notoserif/NotoSerif%5Bwdth,wght%5D.ttf",
+    "blake3": "db06b083b266b9292cdb52c946f8142d9fc2f22e955fecb6be75e8109e723301",
+    "bytes": 1887192
+  },
+  {
+    "name": "noto-sans-mono",
+    "file": "NotoSansMono.ttf",
+    "covers": "Latin monospace — §6.3's mono of the bundled set",
+    "url": "https://raw.githubusercontent.com/google/fonts/2796410152d4f9524b68ed46e69c1b60f8e0f7c3/ofl/notosansmono/NotoSansMono%5Bwdth,wght%5D.ttf",
+    "blake3": "84a0df38487cf7aec21057baa90ab72572fefa921f06df3606260d5fe03d942f",
+    "bytes": 1708408
+  },
+  {
+    "name": "noto-emoji-flags",
+    "file": "NotoColorEmoji-flagsonly.ttf",
+    "covers": "flag emoji, which the bundled colour face leaves out",
+    "url": "https://raw.githubusercontent.com/googlefonts/noto-emoji/f3ae03f5e9b3b8516fa151f7168159ca1a3e7515/fonts/NotoColorEmoji-flagsonly.ttf",
+    "blake3": "6742dc899ec5c5c09dcb1d51e9f12cea3986b71452b801814d122e4602c46336",
+    "bytes": 872840
+  }
+]

@@ -14,12 +14,41 @@ pub mod fonts;
 pub mod output;
 pub mod store;
 
+use std::fs;
+use std::path::Path;
+
 use marquee_scene::{Diagnostic, DiagnosticCode, JsonPointer};
 
 pub use assets::FsAssetSource;
 pub use fonts::FsFontProvider;
 pub use output::FsOutputSink;
 pub use store::FsSceneStore;
+
+/// Writes beside the target and renames over it.
+///
+/// The temporary lives in the same directory so the rename stays on one
+/// filesystem — across a mount boundary it would be a copy, and copies are not
+/// atomic. Its name carries the process id: two `marquee` processes saving one
+/// document would otherwise write the same temporary and interleave, and §4.2's
+/// `serve` will hold this same store across concurrent requests.
+///
+/// It lives here rather than in one port because every write in this crate goes
+/// through it: a half-written file is a file some other part of the product
+/// will read and believe, whether it is a document or a face.
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let temporary = path.with_extension(format!("marquee-tmp-{}", std::process::id()));
+    fs::write(&temporary, bytes)?;
+    match fs::rename(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
 
 /// A filesystem failure as a diagnostic, without a document path.
 ///

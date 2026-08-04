@@ -20,7 +20,15 @@ import type { ProjectBridge, ProjectInfo, SceneChanged } from '../bridge';
 import type { Diagnostic, DeviceSpec, Rect, Scene } from '../scene/generated';
 import type { Autosave, SceneStore } from '../scene';
 import { startAutosave } from '../scene';
-import type { ExportProgress, ExportSummary, HostError, RenderSession } from '../render';
+import { collectUploads, createExportPool } from '../render';
+import type {
+  ExportAllRequest,
+  ExportPool,
+  ExportProgress,
+  ExportSummary,
+  HostError,
+  RenderSession,
+} from '../render';
 
 /** §3.2's preview scale. An export is 1× and goes through `exportAll`. */
 export const PREVIEW_SCALE = 0.25;
@@ -41,6 +49,13 @@ export interface EditorParts {
   store: SceneStore;
   bridge: ProjectBridge;
   session: RenderSession;
+  /**
+   * How an export gets its pool. Injected so the editor is testable without
+   * spawning real workers — one is created per export and terminated with it,
+   * because N warmed WASM instances are not something to hold idle between
+   * one export and the next.
+   */
+  createPool?: () => ExportPool;
 }
 
 export class Editor {
@@ -82,6 +97,7 @@ export class Editor {
   readonly #store: SceneStore;
   readonly #bridge: ProjectBridge;
   readonly #session: RenderSession;
+  readonly #createPool: () => ExportPool;
   readonly #autosave: Autosave;
   /** The single funnel. Every mutation from every surface goes through it. */
   readonly edit: EditModel;
@@ -100,6 +116,10 @@ export class Editor {
     this.#store = parts.store;
     this.#bridge = parts.bridge;
     this.#session = parts.session;
+    this.#createPool =
+      parts.createPool ??
+      (() =>
+        createExportPool(parts.bridge, { largestFrame: largestFrame(parts.project) }));
     this.scene = parts.store.scene as Scene;
     this.device = openingDevice(this.scene, parts.project);
 
@@ -293,31 +313,61 @@ export class Editor {
     return this.#session.validate(text);
   }
 
-  /** Capability 5: compliant PNGs, from the browser, for every device. */
+  /**
+   * Capability 5: compliant PNGs, from the browser, for every device — and
+   * since Phase 5, for every **locale** the document declares (§11).
+   *
+   * Across the pool (§3.3) rather than one frame at a time. The pool is warmed
+   * once and reused for each locale's matrix: warming is the expensive step,
+   * and the faces and screenshots a worker holds do not change between them.
+   */
   async exportAll(): Promise<void> {
     const devices = this.scene.output?.devices ?? [this.device];
-    this.exporting = { device: devices[0] ?? '', frame: 0, total: this.frameCount };
+    const locales = this.scene.output?.locales ?? [this.locale];
+    const perLocale = devices.length * this.frameCount;
+    const total = locales.length * perLocale;
+    this.exporting = { device: devices[0] ?? '', frame: 0, total };
     this.lastExport = undefined;
 
+    const pool = this.#createPool();
     try {
-      const summary = await this.#session.exportAll(
-        {
-          sceneJson: JSON.stringify(this.scene),
-          locale: this.locale,
-          devices,
-          frameCount: this.frameCount,
-        },
-        (progress) => {
-          this.exporting = progress;
-        },
-      );
+      const exportOne = await this.#exporter(pool, locales);
+
+      const diagnostics: Diagnostic[] = [];
+      let written = 0;
+      let done = 0;
+      for (const locale of locales) {
+        const summary = await exportOne(
+          {
+            sceneJson: JSON.stringify(this.scene),
+            locale,
+            devices,
+            frameCount: this.frameCount,
+          },
+          // Counted across the whole export rather than per locale: a bar that
+          // restarts three times is not progress.
+          (progress) => {
+            this.exporting = { device: progress.device, frame: done + progress.frame, total };
+          },
+        );
+        diagnostics.push(...summary.diagnostics);
+        written += summary.written;
+        done += perLocale;
+      }
+
       // Kept apart from `diagnostics` rather than assigned over it: that field
       // is the running preview's, and the next repaint — one caption edit away
       // — would replace the report on the set that was just written.
-      this.lastExport = summary;
+      this.lastExport = { written, diagnostics };
     } catch (error) {
-      this.#report(error);
+      // Carrying the sizing: an export that failed for want of memory looks
+      // exactly like one that failed for any other reason, and "6 workers, ~310
+      // MiB each, device memory assumed" is the line that tells them apart.
+      this.#raise({ kind: 'export', message: `${describe(error)}${poolNote(pool)}` });
     } finally {
+      // Also the disposal. N instances holding a full font set is not something
+      // to keep alive between one export and the next.
+      pool.cancel();
       this.exporting = undefined;
     }
   }
@@ -388,8 +438,31 @@ export class Editor {
     this.edit.invalidateHistory('external-adopt');
   }
 
+  /**
+   * The pool, or the sequential path when the pool cannot be had.
+   *
+   * §3.3's pool is the fast path, not the only one. A browser that refuses a
+   * module `Worker` — a policy that blocks them, an environment without them —
+   * still has the preview session, and Phase 2's one-frame-at-a-time export
+   * stays in the codebase for exactly this. The fallback is announced rather
+   * than silent: an export that quietly takes eight times as long is a bug
+   * report nobody can write.
+   */
+  async #exporter(pool: ExportPool, locales: string[]): Promise<Exporter> {
+    try {
+      await pool.warm(await collectUploads(this.#bridge, this.project.font_index, locales));
+      return (request, onProgress) => pool.run(request, onProgress);
+    } catch (error) {
+      this.#raise({
+        kind: 'export-pool',
+        message: `${describe(error)} — exporting one frame at a time instead`,
+      });
+      return (request, onProgress) => this.#session.exportAll(request, onProgress);
+    }
+  }
+
   #report(error: unknown): void {
-    this.#raise({ kind: 'editor', message: error instanceof Error ? error.message : String(error) });
+    this.#raise({ kind: 'editor', message: describe(error) });
   }
 
   /**
@@ -400,6 +473,61 @@ export class Editor {
   #raise(error: HostError): void {
     this.hostErrors = [...this.hostErrors, error].slice(-HOST_ERROR_LIMIT);
   }
+}
+
+/**
+ * One locale's matrix, however it is being rendered.
+ *
+ * The pool and the sequential session take the same request and answer with the
+ * same summary — which is what makes the fallback a substitution rather than a
+ * second export path with its own rules.
+ */
+type Exporter = (
+  request: ExportAllRequest,
+  onProgress: (progress: ExportProgress) => void,
+) => Promise<ExportSummary>;
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * What the pool decided, in a form a bug report can carry.
+ *
+ * `perWorker` is exact and `measured` says whether the machine's memory was
+ * reported or assumed — which is the difference between "this build sized it
+ * wrong" and "this browser would not say".
+ */
+function poolNote(pool: ExportPool): string {
+  const sizing = pool.sizing;
+  // No workers means no pool ran — the sequential fallback did, and a note
+  // about a pool would describe something that never existed.
+  if (!sizing || sizing.workers === 0) {
+    return '';
+  }
+  const mib = Math.round(sizing.perWorker / (1024 * 1024));
+  const memory = sizing.measured ? 'reported' : 'assumed';
+  const chosen = sizing.automatic ? `device memory ${memory}` : 'count set by hand';
+  return ` (${sizing.workers} workers, ~${mib} MiB each, ${chosen})`;
+}
+
+/**
+ * The biggest frame any export from this project will rasterize.
+ *
+ * The pool sizes its scratch allowance against it, and the catalog is where
+ * device dimensions live — a copy of the largest one in the pool would go stale
+ * on the next iPad.
+ */
+function largestFrame(project: ProjectInfo): { w: number; h: number } | undefined {
+  return project.devices.reduce<{ w: number; h: number } | undefined>(
+    (largest, spec) =>
+      !largest || spec.screen.w * spec.screen.h > largest.w * largest.h
+        ? spec.screen
+        : largest,
+    // A catalog with nothing in it leaves the pool on its own assumption rather
+    // than sizing its scratch against a zero-pixel frame.
+    undefined,
+  );
 }
 
 /**

@@ -9,9 +9,11 @@
 // that would catch a float difference before it reached a store submission.
 //
 // The browser half goes through `serve` rather than reading files directly: the
-// editor discovers assets from `/api/assets` and uploads them by content hash,
-// so running the real route exercises Flow H and Flow L instead of a shortcut
-// that only this script would ever take.
+// editor discovers assets from `/api/assets` and faces from `/api/fonts` and
+// uploads both, so running the real routes exercises Flow H and Flow L instead
+// of a shortcut that only this script would ever take. The fonts matter as much
+// as the assets — a session left on its own built-in face is comparing a
+// different font set against the CLI's and reporting the result as identity.
 
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -36,6 +38,13 @@ const run = (command, args, options = {}) =>
 function scaffold() {
   const root = mkdtempSync(join(tmpdir(), 'marquee-identity-'));
   const scene = JSON.parse(readFileSync(SPEC_EXAMPLE, 'utf8'));
+
+  // §6.1's own caption shape, because §13.2's colour glyphs are the newest way
+  // the two targets could disagree: a COLRv1 lock is gradient fills and layer
+  // composites, which is exactly where `tiny-skia`'s wasm32 and x86-64 SIMD
+  // paths would diverge if they were going to. The document's `fallbacks`
+  // already names the emoji family.
+  scene.frames[0].caption.text += ' 🔒';
   writeFileSync(join(root, 'scene.json'), JSON.stringify(scene, null, 2));
 
   mkdirSync(join(root, 'shots', LOCALE), { recursive: true });
@@ -109,6 +118,20 @@ async function wasmFrames(base, count) {
   const session = new MarqueeSession();
 
   const sceneJson = await (await fetch(`${base}/api/scene`)).text();
+
+  // Faces, in the order the server lists them — which is the order the native
+  // driver loads them in, and therefore the order this session must hold them
+  // in for `FontSet::first` and the §6.3 fallback walk to agree across targets.
+  // Uploading them at all is not optional: the bundled set is two faces since
+  // Phase 5, and a session running on its own built-in copy would be comparing
+  // a different font set against the CLI's and calling the result identity.
+  const faces = await (await fetch(`${base}/api/fonts`)).json();
+  for (const face of faces) {
+    const bytes = new Uint8Array(
+      await (await fetch(`${base}/api/fonts/${face.face_id}`)).arrayBuffer(),
+    );
+    session.put_font(face.face_id, bytes);
+  }
 
   // Flow H: hashes first, then only the bytes this session does not hold.
   const assets = await (await fetch(`${base}/api/assets`)).json();

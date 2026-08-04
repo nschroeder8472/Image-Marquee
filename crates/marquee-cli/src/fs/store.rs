@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use marquee_scene::{
     DiagnosticCode, LocaleId, Outcome, RawScene, ScenePath, SceneStore, StringKey, StringTable,
 };
 
-use crate::fs::failure;
+use crate::fs::{failure, write_atomically};
 use crate::paths::resolve_in_root;
 
 /// Where §11 keeps translated captions.
@@ -119,28 +119,6 @@ impl SceneStore for FsSceneStore {
                 format!("{relative} could not be read: {error}"),
                 "check the file's permissions",
             )]),
-        }
-    }
-}
-
-/// Writes beside the target and renames over it.
-///
-/// The temporary lives in the same directory so the rename stays on one
-/// filesystem — across a mount boundary it would be a copy, and copies are not
-/// atomic. Its name carries the process id: two `marquee` processes saving one
-/// document would otherwise write the same temporary and interleave, and §4.2's
-/// `serve` will hold this same store across concurrent requests.
-fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-
-    let temporary = path.with_extension(format!("marquee-tmp-{}", std::process::id()));
-    fs::write(&temporary, bytes)?;
-    match fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            Err(error)
         }
     }
 }

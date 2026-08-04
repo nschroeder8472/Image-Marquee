@@ -33,11 +33,11 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use marquee_render::fonts::FontSet;
 use marquee_render::ports::{OutputSink, OutputTarget};
-use marquee_render::{AssetId, bundled};
+use marquee_render::AssetId;
 use marquee_scene::{DeviceCatalog, DeviceId, DeviceSpec, LocaleId, Scene};
 use serde::{Deserialize, Serialize};
 
-use crate::fs::fonts::{BUNDLED_FACE_ID, FONTS_DIR, FsFontProvider};
+use crate::fs::fonts::{FONTS_DIR, FsFontProvider, bundled_face};
 use crate::fs::output::FsOutputSink;
 use crate::serve::state::{Revision, Saved, ServeState, revision_of, write_atomic};
 
@@ -221,14 +221,16 @@ pub async fn list_fonts(State(state): Shared) -> Json<Vec<FontFaceEntry>> {
 
 /// The bytes behind one face id.
 ///
-/// The bundled face is compiled in and has no file; everything else is a name
-/// in `fonts/`, and goes through the same containment check as any other path.
+/// A bundled face is compiled in and has no file; everything else is a name in
+/// `fonts/`, and goes through the same containment check as any other path.
+/// Which ids are bundled is asked of `bundled_face` rather than spelled here,
+/// so this cannot answer for fewer faces than `/api/fonts` advertises.
 pub async fn get_font(
     State(state): Shared,
     UrlPath(face_id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
-    let bytes = if face_id == BUNDLED_FACE_ID {
-        bundled::NOTO_SANS.to_vec()
+    let bytes = if let Some(bundled) = bundled_face(&face_id) {
+        bundled.to_vec()
     } else {
         let resolved =
             state.resolve(&format!("{FONTS_DIR}/{face_id}")).map_err(ApiError::forbidden)?;

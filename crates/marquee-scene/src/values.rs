@@ -113,6 +113,33 @@ string_newtype! {
     ScenePath
 }
 
+impl AssetRef {
+    /// The placeholder §11 defines, written literally in the document:
+    /// `shots/{locale}/01.png`.
+    pub const LOCALE_PLACEHOLDER: &'static str = "{locale}";
+
+    /// This path with every `{locale}` replaced by the run's locale.
+    ///
+    /// Unchanged when the path carries no placeholder, which is every document
+    /// written before the convention existed. Substitution is total rather than
+    /// first-match: `shots/{locale}/{locale}-01.png` names the locale twice on
+    /// purpose, and replacing one occurrence would produce a path nobody wrote.
+    ///
+    /// The result is still only project-relative text. Containment stays the
+    /// driver's job, as it is for every `AssetRef` — a locale is author input
+    /// like any other, so this cannot be the place that decides a path is safe.
+    ///
+    /// Constructed directly rather than through [`Self::new`], and the reason
+    /// has to survive the next change to that validator: `new` rejects empty
+    /// and whitespace-only input, and substituting a `LocaleId` — itself
+    /// non-empty by the same rule — into a non-empty path cannot produce
+    /// either. A validator that grows a rule this argument does not cover
+    /// needs this call routed through it.
+    pub fn for_locale(&self, locale: &LocaleId) -> Self {
+        Self(self.0.replace(Self::LOCALE_PLACEHOLDER, locale.as_str()))
+    }
+}
+
 /// RFC 6901 JSON Pointer. Ordered so it can key a `BTreeMap` deterministically.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
 pub struct JsonPointer(String);

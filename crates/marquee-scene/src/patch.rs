@@ -31,6 +31,11 @@ impl LockSet {
         self.0.iter().any(|lock| lock.covers(path))
     }
 
+    /// Every pinned path, in pointer order.
+    pub fn paths(&self) -> impl Iterator<Item = &JsonPointer> {
+        self.0.iter()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -108,6 +113,15 @@ pub fn apply_patch(
             }
         }
     }
+
+    // Stripping keys out of the patch protects a lock only where the patch is
+    // an *object* all the way down to it. RFC 7386 replaces an array
+    // wholesale, so a document patch carrying `frames: [...]` — which is what
+    // §9.1's own example asks for, "a darker palette across the set" — walks
+    // straight past every lock beneath `/frames`. Restoring from the base after
+    // the merge is the rule that holds for both shapes, and it states the
+    // guarantee directly: a locked path keeps the value it had.
+    restore_locked(base.as_value(), &mut merged, locks, &mut stripped);
 
     let mut diagnostics = lock_diagnostics(&stripped);
 
@@ -223,6 +237,38 @@ fn strip_locked(
         kept.insert(key.clone(), strip_locked(value, &child_path, locks, stripped));
     }
     Value::Object(kept)
+}
+
+/// Puts back anything a lock covers that the merge changed anyway.
+///
+/// Only what the base actually had: a lock on a path the document never
+/// carried protects nothing, and inventing a value for it would write
+/// something the author never set.
+fn restore_locked(
+    base: &Value,
+    merged: &mut Value,
+    locks: &LockSet,
+    stripped: &mut Vec<JsonPointer>,
+) {
+    for lock in locks.paths() {
+        let pointer = lock.as_str();
+        let Some(before) = base.pointer(pointer) else {
+            continue;
+        };
+        if merged.pointer(pointer) == Some(before) {
+            continue;
+        }
+        // `pointer_mut` fails when the merge removed an ancestor — a locked
+        // caption inside a frame the patch deleted. That is a lock that could
+        // not be honoured rather than one that was, so it is not recorded as
+        // stripped; `check_invariants` speaks for the document that results.
+        if let Some(slot) = merged.pointer_mut(pointer) {
+            *slot = before.clone();
+            if !stripped.contains(lock) {
+                stripped.push(lock.clone());
+            }
+        }
+    }
 }
 
 fn lock_diagnostics(stripped: &[JsonPointer]) -> Vec<Diagnostic> {
@@ -483,5 +529,69 @@ mod tests {
 
         let remaining: Vec<&str> = scene.meta.locks.iter().map(|p| p.as_str()).collect();
         assert_eq!(remaining, vec!["/frames/0/caption"]);
+    }
+
+    /// §9.1: "Hand-tune frame 2, then ask for a darker palette across the set,
+    /// and frame 2's locked values survive."
+    ///
+    /// Regression. Locks were enforced by stripping keys out of the *patch*,
+    /// which only reaches a locked path when the patch is an object all the way
+    /// down to it. RFC 7386 replaces an array wholesale, so a document patch
+    /// carrying `frames: [...]` — the literal shape of "across the set" —
+    /// walked past every lock beneath `/frames` and rewrote them. Invisible
+    /// until Phase 6, because the editor patches one path at a time and the
+    /// `{"frame": n}` convenience form targets the element.
+    #[test]
+    fn a_lock_survives_a_patch_that_replaces_the_whole_frames_array() {
+        let locks: LockSet =
+            [JsonPointer::new("/frames/1/caption/text").expect("a pointer")].into_iter().collect();
+        let patch = MergePatch::Document(serde_json::json!({
+            "frames": [
+                { "caption": { "text": "changed" } },
+                { "caption": { "text": "should not land" } },
+            ],
+        }));
+
+        let outcome = apply_patch(&base(), &patch, &locks, &catalog());
+
+        let result = outcome.output.expect("the patch applies");
+        let captions: Vec<&str> = result
+            .scene
+            .frames
+            .iter()
+            .map(|frame| {
+                frame.caption.as_ref().and_then(|caption| caption.text.as_deref()).unwrap_or("")
+            })
+            .collect();
+        assert_eq!(captions[0], "changed", "an unlocked frame still takes the patch");
+        assert_eq!(captions[1], "second", "the locked caption keeps the value it had");
+        assert_eq!(
+            result.stripped,
+            vec![JsonPointer::new("/frames/1/caption/text").expect("a pointer")],
+            "and the caller is told which lock refused it"
+        );
+    }
+
+    /// A lock on something the document never carried protects nothing — and
+    /// must not invent a value to protect.
+    #[test]
+    fn a_lock_on_an_absent_path_neither_restores_nor_reports() {
+        let locks: LockSet =
+            [JsonPointer::new("/frames/0/subcaption/text").expect("a pointer")].into_iter().collect();
+        let patch = MergePatch::Document(serde_json::json!({
+            "frames": [{ "subcaption": { "text": "new" } }, {}],
+        }));
+
+        let outcome = apply_patch(&base(), &patch, &locks, &catalog());
+
+        let result = outcome.output.expect("the patch applies");
+        assert!(result.stripped.is_empty(), "nothing was there to keep");
+        assert_eq!(
+            result.scene.frames[0]
+                .subcaption
+                .as_ref()
+                .and_then(|block| block.text.as_deref()),
+            Some("new"),
+        );
     }
 }

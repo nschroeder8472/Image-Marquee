@@ -1,6 +1,10 @@
 [package]
 name = "marquee-cli"
 description = "The `marquee` command: render, validate, serve, init, devices, fonts."
+# `index-subsets` is a development tool that shares this crate's `ureq` and
+# `blake3`; without this, adding it would have made every `cargo run -p
+# marquee-cli` ambiguous, including the ones in the editor's own scripts.
+default-run = "marquee"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +19,9 @@ path = "src/main.rs"
 # implementation, and §4.1 makes it the same binary either way. Extract in
 # Phase 6 if `/mcp` and the stdio verb genuinely need shared handlers.
 axum = { version = "0.8.7", features = ["ws"] }
+# Same hash the asset cache identifies bytes by, used here to verify a fetched
+# subset before it is installed. Already in the tree via `marquee-render`.
+blake3 = { version = "1.8.5", default-features = false }
 clap = { version = "4.6.5", features = ["derive"] }
 futures-util = { version = "0.3.31", default-features = false }
 marquee-render = { path = "../marquee-render" }
@@ -24,6 +31,15 @@ serde = { workspace = true }
 serde_json.workspace = true
 tokio = { version = "1.48.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 tower-http = { version = "0.6.7", features = ["fs", "set-header"] }
+# Used by `index-subsets` to prove a fetched release is a face before its hash
+# becomes the trust anchor every later install is checked against. Already in
+# the tree via `marquee-render`, so this adds a name rather than a build.
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
+# The only thing in the workspace that opens a socket outbound, and it is
+# reachable from exactly one verb (§13.3). Blocking and `rustls`-backed: the
+# provisioning path is a short synchronous command, and pulling an async
+# runtime in behind it would put one under `render` and `validate` too.
+ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 image = { version = "0.25.9", default-features = false, features = ["png"] }

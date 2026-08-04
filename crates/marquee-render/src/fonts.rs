@@ -53,10 +53,12 @@ pub struct FontFaceInfo {
 /// How a colour face stores its glyphs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorGlyphs {
-    /// Layered outlines with a palette — COLR/CPAL, or SVG.
+    /// Layered outlines with a palette — COLR/CPAL. The one this build draws.
     Colr,
     /// Embedded bitmaps — CBDT/CBLC or sbix.
     Bitmap,
+    /// SVG-in-OpenType. A different table needing a different renderer.
+    Svg,
 }
 
 /// Vertical metrics, scaled to a requested size.
@@ -197,16 +199,36 @@ impl FontSet {
         };
 
         let id = FontId(self.faces.len() as u32);
+        let colour = face.info.color.is_some();
         self.faces.push(face);
+
+        // The first colour face loaded becomes the emoji fallback unless a
+        // document names one. §6.3 requires the emoji face to be *present*, and
+        // presence is not reach: the cluster walk ends at `self.emoji`, which
+        // only an explicit `theme.fonts` entry used to set — so a bundled face
+        // nobody named was loaded, listed, and never consulted. An explicit
+        // `set_emoji` still wins.
+        if colour && self.emoji.is_none() {
+            self.emoji = Some(id);
+        }
+
         Outcome::ok(id)
     }
 
     /// Names the face colour clusters fall back to (§6.3). Reports whether the
     /// family was actually loaded, so a driver cannot believe it provisioned
     /// emoji when it did not.
+    ///
+    /// A family that was never loaded leaves the existing fallback in place.
+    /// §6.3 bundles a colour face so that *something* renders; turning one
+    /// missing family into tofu for every emoji in the document would spend
+    /// that. The `false` is what the caller reports on.
     pub fn set_emoji(&mut self, family: &FamilyName) -> bool {
-        self.emoji = self.faces.iter().position(|face| &face.info.family == family).map(|at| FontId(at as u32));
-        self.emoji.is_some()
+        let Some(at) = self.faces.iter().position(|face| &face.info.family == family) else {
+            return false;
+        };
+        self.emoji = Some(FontId(at as u32));
+        true
     }
 
     /// The order `theme.fallbacks` gave, honoured as given (§6.3).
@@ -251,7 +273,8 @@ impl FontSet {
         family: &FontSpec,
         fallbacks: &[FamilyName],
     ) -> ClusterFont {
-        let covers_all = |face: &Face| cluster.chars().all(|c| face.coverage.covers(c));
+        let covers_all =
+            |face: &Face| cluster.chars().filter(|c| !is_ignorable(*c)).all(|c| face.coverage.covers(c));
 
         if let Some(id) = self.best_match(family)
             && covers_all(&self.faces[id.0 as usize])
@@ -274,7 +297,9 @@ impl FontSet {
             return ClusterFont::Found(id);
         }
 
-        ClusterFont::Missing { codepoints: cluster.chars().collect() }
+        ClusterFont::Missing {
+            codepoints: cluster.chars().filter(|c| !is_ignorable(*c)).collect(),
+        }
     }
 
     /// The face a spec names, ignoring coverage. What a block's line height and
@@ -385,6 +410,13 @@ impl Outliner<'_> {
     /// Font units per em, the divisor that turns an outline into pixels.
     pub fn units_per_em(&self, font: FontId) -> f32 {
         self.set.face(font).units_per_em
+    }
+
+    /// The parsed face, for the one caller that needs more of it than an
+    /// outline: a COLR glyph is a graph of layers, not a path, so `raster/emoji`
+    /// walks it through `ttf-parser` directly.
+    pub fn parsed(&self, font: FontId) -> &ttf_parser::Face<'_> {
+        self.face(font)
     }
 
     /// The parsed face an id names — see [`FontSet::face`] for why this is one
@@ -512,6 +544,23 @@ impl FontSet {
     }
 }
 
+/// Codepoints that carry no glyph and are consumed by shaping.
+///
+/// Coverage is about what a face can *draw*, and these are instructions rather
+/// than characters — a variation selector says "use the colour form of the
+/// codepoint before me", a zero-width joiner says "combine". No font maps them,
+/// so counting them as coverage misses made `❤️` — U+2764 followed by U+FE0F —
+/// fail §6.4 with an error naming a subset that could not have fixed it.
+fn is_ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{200B}'..='\u{200F}'      // zero-width space through RTL/LTR marks
+        | '\u{2060}'..='\u{2064}'    // word joiner and invisible operators
+        | '\u{FE00}'..='\u{FE0F}'    // variation selectors 1–16
+        | '\u{FEFF}'                 // zero-width no-break space
+        | '\u{E0000}'..='\u{E007F}'  // tag characters, as used by flag sequences
+    )
+}
+
 /// Prefers the typographic family (name id 16) over the legacy one (id 1):
 /// "Inter" rather than "Inter SemiBold", so weights of one family stay one
 /// family and the fallback chain is not defeated by a style suffix.
@@ -531,14 +580,22 @@ fn family_of(face: &ttf_parser::Face<'_>) -> Option<FamilyName> {
         .and_then(|raw| FamilyName::new(raw).ok())
 }
 
-/// Outlines are checked first: a face carrying both COLR and a bitmap strike
-/// renders better from the outlines at export resolution.
+/// COLR is checked first: a face carrying both COLR and a bitmap strike renders
+/// better from the outlines at export resolution, and COLR is the one mechanism
+/// this build can draw.
+///
+/// SVG is its own answer rather than sharing COLR's. The two were reported
+/// together while neither was implemented, which read as harmless and was not:
+/// an SVG-only face would have taken the COLR path, found no paint graph, and
+/// drawn nothing while claiming to be handled.
 fn draws_its_own_colour(face: &ttf_parser::Face<'_>) -> Option<ColorGlyphs> {
     let tables = face.tables();
-    if tables.colr.is_some() || tables.svg.is_some() {
+    if tables.colr.is_some() {
         Some(ColorGlyphs::Colr)
     } else if tables.cbdt.is_some() || tables.sbix.is_some() {
         Some(ColorGlyphs::Bitmap)
+    } else if tables.svg.is_some() {
+        Some(ColorGlyphs::Svg)
     } else {
         None
     }
@@ -625,6 +682,63 @@ mod tests {
             ClusterFont::Missing { codepoints: vec!['a', '写'] },
             "splitting a cluster across faces composes it wrongly"
         );
+    }
+
+    /// Regression: `❤️` is U+2764 followed by U+FE0F, and no font maps a
+    /// variation selector. Counting it as a coverage miss failed §6.4 with an
+    /// error naming a subset that could not have fixed it — on one of the most
+    /// common emoji in an App Store caption.
+    #[test]
+    fn a_variation_selector_is_not_a_coverage_miss() {
+        let mut fonts = FontSet::default();
+        let id = fonts.add_face(crate::bundled::NOTO_COLOR_EMOJI.into(), 0).output.expect("parses");
+        let spec = FontSpec {
+            family: fonts.info(id).family.clone(),
+            weight: fonts.info(id).weight,
+            italic: false,
+        };
+
+        let found = fonts.resolve_cluster("\u{2764}\u{FE0F}", &spec, &[]);
+
+        assert!(matches!(found, ClusterFont::Found(_)), "❤️ is coverable: {found:?}");
+    }
+
+    #[test]
+    fn a_codepoint_no_face_covers_is_still_reported_without_its_selectors() {
+        let mut fonts = FontSet::default();
+        let id = fonts.add_face(test_fonts::sans(), 0).output.expect("parses");
+        let spec = FontSpec {
+            family: fonts.info(id).family.clone(),
+            weight: fonts.info(id).weight,
+            italic: false,
+        };
+
+        let found = fonts.resolve_cluster("\u{1F600}\u{FE0F}", &spec, &[]);
+
+        let ClusterFont::Missing { codepoints } = found else {
+            panic!("a Latin face does not cover an emoji");
+        };
+        assert_eq!(codepoints, vec!['\u{1F600}'], "the selector is not what is missing");
+    }
+
+    #[test]
+    fn a_colour_face_becomes_the_emoji_fallback_without_being_named() {
+        // §6.3 requires the emoji face to be present; presence is not reach.
+        // The cluster walk ends at the emoji slot, which only an explicit
+        // `theme.fonts` entry used to fill — so a bundled face nobody named was
+        // loaded, listed, and never consulted.
+        let mut fonts = FontSet::default();
+        let latin = fonts.add_face(test_fonts::sans(), 0).output.expect("parses");
+        fonts.add_face(crate::bundled::NOTO_COLOR_EMOJI.into(), 0).output.expect("parses");
+        let spec = FontSpec {
+            family: fonts.info(latin).family.clone(),
+            weight: fonts.info(latin).weight,
+            italic: false,
+        };
+
+        let found = fonts.resolve_cluster("🔒", &spec, &[]);
+
+        assert!(matches!(found, ClusterFont::Found(_)), "the bundled face is the fallback");
     }
 
     #[test]

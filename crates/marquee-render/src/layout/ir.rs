@@ -560,10 +560,21 @@ pub enum GlyphColor {
     /// Outlines filled with one paint — the overwhelmingly common case, and the
     /// only one that can carry a gradient or a clipped image (§6.5).
     Monochrome(Paint),
-    /// The face draws its own colour: COLR/CPAL layers.
-    Colr,
+    /// The face draws its own colour: COLR/CPAL layers, which `raster/emoji`
+    /// walks into fills (§13.2).
+    ///
+    /// Carries the block's declared paint even so. A colour face is not colour
+    /// *everywhere* — every glyph it has no COLR entry for is drawn from its
+    /// outline, and those are the block's text, so they take the block's
+    /// colour. Dropping the paint here made them black on any background,
+    /// which is invisible on the dark one §6.1's own example uses.
+    Colr(Paint),
     /// The face draws its own colour: embedded bitmaps (CBDT/sbix).
     Bitmap,
+    /// The face draws its own colour: SVG-in-OpenType. Its own variant rather
+    /// than COLR's, because it needs a different renderer — reporting the two
+    /// together hid an SVG face taking the COLR path and drawing nothing.
+    Svg,
 }
 
 /// Concrete form of the domain's `Stroke` — same fields, resolved colour.
