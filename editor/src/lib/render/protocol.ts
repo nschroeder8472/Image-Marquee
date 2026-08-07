@@ -32,6 +32,26 @@ export interface ExportRequest {
   locale: string;
   frame: number;
   seq: number;
+  /**
+   * Encode a review-page thumbnail from this frame's pixmap while it exists.
+   *
+   * Per frame because that is what an export is here: the pool drives one call
+   * per frame, so there is no single response a finished page could ride on.
+   * The rows are collected and the page asked for once, at the end.
+   */
+  contact_sheet: boolean;
+}
+
+/** One row of the review page, as `contact::Entry` spells it. */
+export interface ContactEntry {
+  locale: string;
+  device: string;
+  index: number;
+  caption: string | null;
+  declared: { w: number; h: number };
+  actual: { w: number; h: number };
+  severity: 'error' | 'warning' | null;
+  thumbnail: number[];
 }
 
 export type ToWorker =
@@ -60,6 +80,31 @@ export type ToWorker =
    * queues behind whatever the worker is painting.
    */
   | { t: 'expandAt'; seq: number; scene_json: string; path: string }
+  /**
+   * The review page, from rows the pool collected across a whole run.
+   *
+   * Built in the worker rather than here for the reason §4.1 gives: a second
+   * implementation of the page is a second thing that can disagree with what
+   * the CLI writes, and this artifact exists to be compared.
+   */
+  | { t: 'contactSheet'; seq: number; entries: ContactEntry[] }
+  /** The bundled starting points (§12, Phase 7). Compiled in, so no upload. */
+  | { t: 'templates'; seq: number }
+  /**
+   * One template wired to this project's screenshots.
+   *
+   * `current_scene_json` is what keeps §8.5's locked properties alive across
+   * the swap; `null` for a project with no document yet.
+   */
+  | {
+      t: 'applyTemplate';
+      seq: number;
+      id: string;
+      screenshots: string[];
+      current_scene_json: string | null;
+    }
+  /** A palette read off a screenshot the worker already holds. */
+  | { t: 'suggestPalette'; seq: number; asset: string }
   /** Text the drawer holds, which is not yet the document. */
   | { t: 'validate'; seq: number; scene_json: string };
 
@@ -78,7 +123,27 @@ export type FromWorker =
       bounds: Record<string, Rect>;
       computed: Record<string, ConcreteValue>;
     }
-  | { t: 'exportPng'; seq: number; frame: number; slug: string; png: ArrayBuffer }
+  | {
+      t: 'exportPng';
+      seq: number;
+      frame: number;
+      slug: string;
+      png: ArrayBuffer;
+      /** Present only when the request asked for one. */
+      thumbnail: number[] | undefined;
+      declared: { w: number; h: number };
+      actual: { w: number; h: number };
+    }
+  | { t: 'contactSheetBuilt'; seq: number; html: string }
+  | { t: 'templatesListed'; seq: number; items: TemplateInfo[] }
+  | {
+      t: 'templateApplied';
+      seq: number;
+      scene_json: string;
+      locks_kept: string[];
+      locks_dropped: string[];
+    }
+  | { t: 'paletteSuggested'; seq: number; suggestion: PaletteSuggestion }
   | { t: 'diagnostics'; seq: number; items: Diagnostic[] }
   | { t: 'expanded'; seq: number; value: ConcreteValue; provenance: Provenance }
   /**
@@ -105,7 +170,37 @@ export interface ExportResponse {
   frame: number;
   slug: string;
   png: Uint8Array;
+  thumbnail?: Uint8Array;
+  declared: { w: number; h: number };
+  actual: { w: number; h: number };
   diagnostics: Diagnostic[];
+}
+
+/** One starting point, as the gallery lists it. */
+export interface TemplateInfo {
+  id: string;
+  name: string;
+  description: string;
+  /** SPDX identifier — `CC0-1.0` for everything bundled (§13.5). */
+  license: string;
+  frames: number;
+}
+
+/** Where a proposed palette entry came from, so the UI can say why. */
+export type SlotSource = 'dominant' | 'accent' | 'contrast';
+
+export interface PaletteSlot {
+  /** `#RRGGBB`, as the document stores it. */
+  color: string;
+  source: SlotSource;
+}
+
+/** The four entries §7's own example names. */
+export interface PaletteSuggestion {
+  bg: PaletteSlot;
+  text: PaletteSlot;
+  accent: PaletteSlot;
+  muted: PaletteSlot;
 }
 
 /** What `MarqueeSession.expand_at` hands back. */

@@ -2,7 +2,11 @@
   /** Device class, save state, and the export button. */
   import type { Editor } from '../app/editor.svelte';
 
-  const { editor }: { editor: Editor } = $props();
+  const {
+    editor,
+    onopenGallery,
+    onopenPalette,
+  }: { editor: Editor; onopenGallery: () => void; onopenPalette: () => void } = $props();
 
   const busy = $derived(editor.exporting !== undefined);
 </script>
@@ -22,6 +26,9 @@
       {/each}
     </select>
   </label>
+
+  <button type="button" disabled={busy} onclick={onopenGallery}>Templates</button>
+  <button type="button" disabled={busy} onclick={onopenPalette}>Theme from shot</button>
 
   <span class="spacer"></span>
 

@@ -9,25 +9,33 @@ pub mod background;
 pub mod devices;
 pub mod diagnostics;
 pub mod elements;
+pub mod palette;
 pub mod parse;
 pub mod patch;
 pub mod resolve;
 pub mod scene;
 pub mod store;
+pub mod templates;
 pub mod validate;
 pub mod values;
 
 pub use background::{Background, GradientStop, ImageFit, MeshBlob, Overlay, PatternKind, ScrimDirection};
 pub use devices::{Bezel, Button, Cutout, CutoutKind, DeviceCatalog, DeviceSide, DeviceSpec};
+pub use palette::{
+    ColorSample, MIN_ACCENT_CONTRAST, MIN_CONTRAST, Slot, SlotSource, Suggestion, contrast_ratio,
+    suggest,
+};
 pub use parse::{RawScene, collect_unknown_keys, parse_scene, parse_value};
 pub use patch::{LockSet, MergePatch, PatchResult, apply_patch};
 pub use resolve::{ConcreteValue, Provenance, ResolvedScene, Resolver, StringTable};
 pub use store::SceneStore;
+pub use templates::{Applied, Template, TemplateCatalog};
 pub use validate::{BitDepth, ComplianceProfile, FlattenPolicy, MAX_FRAMES, check_compliance};
 pub use diagnostics::{Diagnostic, DiagnosticCode, Outcome, Severity};
 pub use elements::{
-    Anchor, BezelImage, BoxFit, BoxSpec, DeviceElement, Glare, Shadow, ShadowPreset, ShadowSpec,
-    Stroke, TextAlign, TextBlock, TextFill,
+    Anchor, BezelImage, BoxFit, BoxSpec, DeviceElement, Glare, Glass, GlassPreset, GlassSpec,
+    Reflection, ReflectionPreset, ReflectionSpec, Shadow, ShadowPreset, ShadowSpec, Stroke,
+    TextAlign, TextBlock, TextFill,
 };
 pub use scene::{
     CoordSpace, CustomLayout, FrameSpec, Layout, LayoutPreset, Meta, NamingScheme, Output,
@@ -36,5 +44,6 @@ pub use scene::{
 pub use values::{
     AssetRef, ColorRef, Degrees, DeviceId, Dimension, FamilyName, FontRef, FontSpec, Inset,
     JsonPointer, LocaleId, NamedRegion, ParseError, Point, Pose, PoseAngles, PosePreset, Position,
-    PositionPair, Rect, Rgb, Rgba, SchemaVersion, ScenePath, Seed, SizePx, StringKey, TokenName,
+    PositionPair, Rect, Rgb, Rgba, SchemaVersion, ScenePath, Seed, SizePx, StringKey, TemplateId,
+    TokenName,
 };

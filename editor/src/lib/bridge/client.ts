@@ -49,6 +49,11 @@ export interface ProjectBridge {
    */
   getStrings(locale: string): Promise<string>;
   postExport(target: OutputTarget, bytes: ArrayBuffer): Promise<void>;
+  /**
+   * The review page for a finished run, written where `marquee render` writes
+   * its own. HTML the WASM session built — this only carries it.
+   */
+  postContactSheet(html: string): Promise<void>;
   watchScene(listener: (change: SceneChanged) => void): Unsubscribe;
 }
 
@@ -151,6 +156,10 @@ export function createProjectBridge(options: BridgeOptions = {}): ProjectBridge 
         slug: target.slug,
       });
       await ok(`/api/export?${query}`, { method: 'POST', body: bytes });
+    },
+
+    async postContactSheet(html) {
+      await ok('/api/contact-sheet', { method: 'POST', body: html });
     },
 
     watchScene(listener) {

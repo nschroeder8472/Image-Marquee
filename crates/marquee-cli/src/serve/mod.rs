@@ -118,6 +118,10 @@ pub fn router(state: Arc<ServeState>) -> Router {
             "/api/export",
             post(api::post_export).layer(DefaultBodyLimit::max(MAX_ENCODED_BYTES)),
         )
+        .route(
+            "/api/contact-sheet",
+            post(api::post_contact_sheet).layer(DefaultBodyLimit::max(MAX_ENCODED_BYTES)),
+        )
         .route("/mcp", post(mcp::post))
         .route("/ws", get(watch::subscribe))
         .with_state(state);

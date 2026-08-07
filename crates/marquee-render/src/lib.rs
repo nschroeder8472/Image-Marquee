@@ -11,6 +11,7 @@
 pub mod analyze;
 pub mod assets;
 pub mod bundled;
+pub mod contact;
 pub mod encode;
 pub mod fonts;
 pub mod layout;

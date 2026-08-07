@@ -14,7 +14,18 @@ use crate::fs::failure;
 use crate::paths::resolve_in_root;
 
 /// Where §10 puts exports.
-const OUT_DIR: &str = "out";
+/// Where §10 puts exports. Public because the review page lands beside the
+/// per-locale trees rather than inside one, and a second module spelling `"out"`
+/// itself is how the two would eventually disagree.
+pub const OUT_DIR: &str = "out";
+
+/// The review page's name inside [`OUT_DIR`].
+///
+/// Here rather than in whichever module writes it: `marquee render` writes one
+/// and `POST /api/contact-sheet` writes the other, and a browser export that
+/// left its page under a different name would be a second artifact nobody
+/// looks at rather than a replacement for the first.
+pub const CONTACT_SHEET: &str = "contact-sheet.html";
 
 /// The longest a generated slug may be.
 ///

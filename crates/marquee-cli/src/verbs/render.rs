@@ -1,15 +1,18 @@
 //! `marquee render` — Flow A, the spine (§5.1).
 
 use marquee_render::ports::{OutputSink, OutputTarget};
-use marquee_render::{FontSet, encode, raster};
+use marquee_render::{FontSet, contact, encode, raster};
 use marquee_scene::{
-    ComplianceProfile, Diagnostic, DiagnosticCode, JsonPointer, LocaleId, ScenePath, SizePx,
+    ComplianceProfile, Diagnostic, DiagnosticCode, JsonPointer, LocaleId, ScenePath, Severity,
+    SizePx,
 };
 
 use crate::cli::RenderArgs;
 use crate::fs::FsOutputSink;
+use crate::paths::resolve_in_root;
 use crate::pipeline::{Laid, Session, attributed};
 use crate::report::{self, Exit};
+use crate::fs;
 
 /// §3.2's preview scale.
 const PREVIEW_SCALE: f32 = 0.25;
@@ -52,9 +55,13 @@ pub fn run(session: &Session, args: &RenderArgs) -> Exit {
     let mut sheets = Vec::new();
     for (locale, device) in plan.combinations() {
         let laid = session.lay_out(&scene, &fonts, locale, device);
-        diagnostics.extend(attributed(laid.diagnostics, locale, device));
+        // Kept per sheet as well as reported: the contact sheet marks a frame
+        // by the worst thing said about it, and a diagnostic pooled with every
+        // other combination's can no longer say which frame it was about.
+        let notes = attributed(laid.diagnostics, locale, device);
+        diagnostics.extend(notes.clone());
         if let Some(laid) = laid.output {
-            sheets.push((locale, device, laid));
+            sheets.push((locale, device, laid, notes));
         }
     }
 
@@ -67,16 +74,31 @@ pub fn run(session: &Session, args: &RenderArgs) -> Exit {
     let sink = FsOutputSink::new(&session.root, scene.output.naming);
     let scale = if args.preview { PREVIEW_SCALE } else { 1.0 };
     let mut written = 0;
+    let mut entries = Vec::new();
 
-    for (locale, device, laid) in &sheets {
-        let produced = export(session, &sink, laid, &fonts, locale, device, args, scale);
+    for (locale, device, laid, notes) in &sheets {
+        let produced = export(session, &sink, laid, &fonts, locale, device, args, scale, notes);
         diagnostics.extend(attributed(produced.diagnostics, locale, device));
-        written += produced.output.unwrap_or(0);
+        if let Some(exported) = produced.output {
+            written += exported.written;
+            entries.extend(exported.entries);
+        }
+    }
+
+    if !args.no_contact_sheet && !entries.is_empty() {
+        diagnostics.extend(write_contact_sheet(&session.root, &entries));
     }
 
     report::print(&diagnostics);
     eprintln!("{}", report::summarize(written, &diagnostics));
     Exit::of(&diagnostics)
+}
+
+/// What one sheet's export produced: files on disk, and rows for the review
+/// page.
+struct Exported {
+    written: usize,
+    entries: Vec<contact::Entry>,
 }
 
 /// Slices, rasterizes, encodes and writes every wanted frame of one sheet.
@@ -90,9 +112,10 @@ fn export(
     device: &marquee_scene::DeviceId,
     args: &RenderArgs,
     scale: f32,
-) -> marquee_scene::Outcome<usize> {
+    notes: &[Diagnostic],
+) -> marquee_scene::Outcome<Exported> {
     let mut diagnostics = Vec::new();
-    let mut written = 0;
+    let mut exported = Exported { written: 0, entries: Vec::new() };
     let frame = laid.sheet.draw_list.sheet.frame;
     let profile = ComplianceProfile::for_size(expected(frame, scale));
 
@@ -103,14 +126,16 @@ fn export(
 
         let view = laid.sheet.draw_list.frame_view(index);
         let rendered = raster::render(&view, scale, fonts, &session.assets);
-        diagnostics.extend(rendered.diagnostics);
+        let mut said = rendered.diagnostics;
         let Some(pixmap) = rendered.output else {
+            diagnostics.extend(said);
             continue;
         };
 
         let encoded = encode::png(&pixmap, &profile);
-        diagnostics.extend(encoded.diagnostics);
+        said.extend(encoded.diagnostics);
         let Some(bytes) = encoded.output else {
+            diagnostics.extend(said);
             continue;
         };
 
@@ -121,13 +146,89 @@ fn export(
             slug: slug_of(laid, index),
         };
         let saved = sink.write(&target, &bytes);
-        diagnostics.extend(saved.diagnostics);
+        said.extend(saved.diagnostics);
         if saved.output.is_some() {
-            written += 1;
+            exported.written += 1;
         }
+
+        // From the pixmap already in hand. Laying the frame out again at a
+        // smaller scale would be the same picture for the price of the whole
+        // pipeline.
+        if !args.no_contact_sheet && let Some(thumbnail) = contact::thumbnail(&pixmap, &profile) {
+            exported.entries.push(contact::Entry {
+                locale: locale.clone(),
+                device: device.clone(),
+                index,
+                caption: Some(laid.captions.get(index).cloned().unwrap_or_default())
+                    .filter(|caption| !caption.is_empty()),
+                declared: frame,
+                actual: SizePx { w: pixmap.width(), h: pixmap.height() },
+                severity: worst(notes, &said, index),
+                thumbnail,
+            });
+        }
+
+        diagnostics.extend(said);
     }
 
-    marquee_scene::Outcome::with(written, diagnostics)
+    marquee_scene::Outcome::with(exported, diagnostics)
+}
+
+/// The worst thing said about one frame, from the sheet's layout diagnostics
+/// and this frame's own raster and encode ones.
+///
+/// Layout diagnostics are filtered by pointer, which is what §9.2's promise
+/// that every pointer navigates the document buys here: `/frames/2/...` is
+/// frame 2's and nothing else's. The frame's own diagnostics carry no path —
+/// a `FrameDrawList` holds none — so they all count.
+fn worst(notes: &[Diagnostic], said: &[Diagnostic], index: usize) -> Option<Severity> {
+    let prefix = format!("/frames/{index}");
+    let about_this_frame = notes.iter().filter(|note| {
+        note.path.as_str() == prefix
+            || note.path.as_str().starts_with(&format!("{prefix}/"))
+    });
+
+    about_this_frame
+        .chain(said)
+        .map(|diagnostic| diagnostic.severity)
+        .min_by_key(|severity| match severity {
+            Severity::Error => 0,
+            Severity::Warning => 1,
+        })
+}
+
+/// Writes the review page beside the locale directories.
+///
+/// At the output root rather than inside a locale or device directory: it is
+/// about the whole run, and `fastlane deliver` reads the per-locale trees.
+fn write_contact_sheet(root: &std::path::Path, entries: &[contact::Entry]) -> Vec<Diagnostic> {
+    let relative = format!("{}/{}", fs::output::OUT_DIR, fs::output::CONTACT_SHEET);
+    let path = match resolve_in_root(root, &relative) {
+        Ok(path) => path,
+        Err(error) => return vec![sheet_failed(&error.to_string())],
+    };
+
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        return vec![sheet_failed(&error.to_string())];
+    }
+    match std::fs::write(&path, contact::page(entries)) {
+        Ok(()) => Vec::new(),
+        Err(error) => vec![sheet_failed(&error.to_string())],
+    }
+}
+
+fn sheet_failed(why: &str) -> Diagnostic {
+    // A warning, not an error: the screenshots are written and submittable, and
+    // failing a release pipeline over a review page nobody in CI reads would be
+    // the wrong trade.
+    Diagnostic::warning(
+        JsonPointer::new(JsonPointer::ROOT).expect("valid"),
+        DiagnosticCode::InvalidValue,
+        format!("the contact sheet could not be written: {why}"),
+    )
+    .with_hint("the screenshots themselves were written; pass --no-contact-sheet to skip it")
 }
 
 /// The size the encoder must see. A preview is deliberately off-size, so its

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use marquee_scene::{
     AssetRef, ConcreteValue, CoordSpace, Diagnostic, DiagnosticCode, FrameSpec, JsonPointer,
-    Outcome, Rect, ResolvedScene, Rgba,
+    Outcome, Rect, ResolvedScene, Rgba, TextBlock,
 };
 
 use crate::assets::{AssetCache, AssetMeta};
@@ -68,7 +68,11 @@ pub fn sheet<S: AssetSource>(
 
     let mut ops = shared_art(&mut pass, scene);
     for (index, frame) in scene.frames.iter().enumerate() {
-        ops.extend(frame_art(&mut pass, scene, frame, index));
+        // The whole list so far, not a fresh one: a glass caption frosts what is
+        // *behind* it, and for most documents that is the sheet's own background,
+        // emitted once above rather than per frame.
+        let art = frame_art(&mut pass, scene, frame, index, &ops);
+        ops.extend(art);
     }
 
     let laid_out = LaidOutSheet {
@@ -130,6 +134,7 @@ fn frame_art<S: AssetSource>(
     scene: &ResolvedScene,
     frame: &FrameSpec,
     index: usize,
+    already_drawn: &[DrawOp],
 ) -> Vec<DrawOp> {
     let at = root().child("frames").child(index.to_string());
     let rect = pass.geometry.frame_rect(index);
@@ -158,13 +163,43 @@ fn frame_art<S: AssetSource>(
         ops.extend(device::emit(pass, element, &scene.device, layout.device, &at.child("device")));
     }
     if let Some(caption) = frame.caption.as_ref() {
-        ops.extend(text::emit(pass, caption, layout.caption, &at.child("caption")));
+        with_glass(pass, &mut ops, already_drawn, caption, layout.caption, &at.child("caption"));
     }
     if let Some(subcaption) = frame.subcaption.as_ref() {
-        ops.extend(text::emit(pass, subcaption, layout.subcaption, &at.child("subcaption")));
+        let at = at.child("subcaption");
+        with_glass(pass, &mut ops, already_drawn, subcaption, layout.subcaption, &at);
     }
 
     ops
+}
+
+/// Emits a text block, frosting whatever is already beneath it first.
+///
+/// The backdrop is not the block's to draw: what goes under a glass panel is
+/// everything drawn before it, which only this level can see. Two sources,
+/// because the sheet's own background is emitted once for a span of frames
+/// rather than inside any one of them — `earlier` is that, `ops` is this
+/// frame's own art so far.
+///
+/// The block is laid out first, since that is what publishes its box rectangle,
+/// and the frosted copy is then spliced in *underneath* the result.
+fn with_glass<S: AssetSource>(
+    pass: &mut Pass<'_, S>,
+    ops: &mut Vec<DrawOp>,
+    earlier: &[DrawOp],
+    block: &TextBlock,
+    slot: Rect,
+    at: &JsonPointer,
+) {
+    let block_ops = text::emit(pass, block, slot, at);
+
+    if let Some((panel, spec)) = text::glass_panel(pass, block, at) {
+        let mut beneath = earlier.to_vec();
+        beneath.extend_from_slice(ops);
+        let frosted = background::glass(&beneath, panel, &spec);
+        ops.extend(frosted);
+    }
+    ops.extend(block_ops);
 }
 
 /// State threaded through one layout pass.
@@ -224,6 +259,7 @@ fn root() -> JsonPointer {
 pub(crate) mod tests {
     use super::*;
     use crate::assets::AssetCache;
+    use crate::layout::ir::LayerEffect;
     use crate::test_fonts;
     use marquee_scene::{
         Bezel, DeviceCatalog, DeviceId, DeviceSpec, LocaleId, Resolver, Scene, SizePx, StringTable,
@@ -325,6 +361,82 @@ pub(crate) mod tests {
             { "caption": { "text": "Two", "size": 48 } }
         ]
     }"##;
+
+    const GLASS_CAPTION: &str = r##"{
+        "version": 1,
+        "sheet": { "background": { "type": "solid", "color": "#101820" } },
+        "frames": [
+            { "caption": { "text": "One", "size": 48, "box": { "fill": "#FFFFFF", "fillOpacity": 0.1, "glass": "frosted" } } }
+        ]
+    }"##;
+
+    #[test]
+    fn a_glass_caption_frosts_the_background_beneath_it() {
+        let laid_out = laid_out(GLASS_CAPTION);
+
+        let clip = laid_out
+            .draw_list
+            .ops
+            .iter()
+            .position(|op| matches!(op, DrawOp::PushClip { .. }))
+            .expect("a glass panel clips its backdrop");
+        assert!(
+            matches!(
+                &laid_out.draw_list.ops[clip + 1],
+                DrawOp::Layer { effect: LayerEffect::Blur { .. }, ops } if !ops.is_empty()
+            ),
+            "the ops beneath the panel must be re-emitted inside it"
+        );
+    }
+
+    #[test]
+    fn the_frosted_copy_holds_the_background_that_was_already_drawn() {
+        // The join is the point: `background::glass` cannot see the frame, and
+        // `text::emit` cannot see what came before it. Only this level can, so
+        // only a test at this level proves the right ops were copied.
+        let laid_out = laid_out(GLASS_CAPTION);
+
+        let copied = laid_out
+            .draw_list
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Layer { effect: LayerEffect::Blur { .. }, ops } => Some(ops),
+                _ => None,
+            })
+            .expect("a frosted backdrop");
+        assert!(
+            copied.iter().any(|op| matches!(
+                op,
+                DrawOp::FillPath { paint: Paint::Solid(Rgba { r: 0x10, g: 0x18, b: 0x20, .. }), .. }
+            )),
+            "the sheet's own background is what is behind the caption: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn a_glass_panel_is_drawn_under_the_text_it_sits_behind() {
+        let laid_out = laid_out(GLASS_CAPTION);
+
+        let ops = &laid_out.draw_list.ops;
+        let frosted = ops
+            .iter()
+            .position(|op| matches!(op, DrawOp::Layer { effect: LayerEffect::Blur { .. }, .. }))
+            .expect("a frosted backdrop");
+        let glyphs =
+            ops.iter().position(|op| matches!(op, DrawOp::Glyphs(_))).expect("a caption");
+        assert!(frosted < glyphs, "frosting drawn over the words would hide them");
+    }
+
+    #[test]
+    fn a_caption_without_glass_copies_nothing() {
+        let laid_out = laid_out(TWO_FRAMES);
+
+        assert!(
+            !laid_out.draw_list.ops.iter().any(|op| matches!(op, DrawOp::PushClip { .. })),
+            "an ordinary caption must not pay for a backdrop it did not ask for"
+        );
+    }
 
     #[test]
     fn the_sheet_is_as_wide_as_its_frames() {

@@ -4,6 +4,8 @@
 
 export { createEditModel } from './model';
 export type { EditModelParts } from './model';
+export { createPaletteAction, defaultSource } from './palette';
+export type { PaletteAction, PaletteSlotName } from './palette';
 export { isRejected } from './types';
 export type {
   BulkResult,

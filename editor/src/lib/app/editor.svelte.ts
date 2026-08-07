@@ -13,8 +13,11 @@
 
 import { createCanvasInteraction } from '../canvas';
 import type { CanvasInteraction } from '../canvas';
-import { createEditModel } from '../edit';
-import type { EditModel, EditState, InvalidationReason } from '../edit';
+import { createEditModel, createPaletteAction, defaultSource } from '../edit';
+import type { EditModel, EditState, InvalidationReason, PaletteAction } from '../edit';
+import { createGallery } from '../gallery';
+import type { Gallery, GalleryCard, PreparedTemplate } from '../gallery';
+import type { PaletteSuggestion } from '../render';
 import { frameOf as frameOfPointer } from '../pointer';
 import type { ProjectBridge, ProjectInfo, SceneChanged } from '../bridge';
 import type { Diagnostic, DeviceSpec, Rect, Scene } from '../scene/generated';
@@ -103,6 +106,10 @@ export class Editor {
   readonly edit: EditModel;
   /** Hit-testing, handles and snapping, over the bounds each preview publishes. */
   readonly canvas: CanvasInteraction;
+  /** Named starting points, previewed on this project's own screenshots. */
+  readonly gallery: Gallery;
+  /** Theming the set from the screenshot it sells. */
+  readonly palette: PaletteAction;
   readonly #unsubscribe: (() => void)[] = [];
 
   /** Surface ids handed out so far, and which frame each canvas shows. */
@@ -132,6 +139,18 @@ export class Editor {
     });
 
     this.canvas = createCanvasInteraction(this.edit);
+
+    this.gallery = createGallery(parts.session, {
+      // Read off the document each time rather than captured once: a gallery
+      // opened after a screenshot is dropped has to preview the set that
+      // exists now, not the one that did at boot.
+      screenshots: () => this.#screenshots(),
+      currentSceneJson: () => JSON.stringify(this.scene),
+      device: () => this.device,
+      locale: () => this.locale,
+    });
+
+    this.palette = createPaletteAction(parts.session, this.edit);
 
     this.#autosave = startAutosave(parts.store, (scene, revision) => this.#save(scene, revision), {
       onError: (error) => this.#report(error),
@@ -169,6 +188,44 @@ export class Editor {
 
   get frameCount(): number {
     return this.scene.frames.length;
+  }
+
+  /** Every screenshot the document names, in filmstrip order. */
+  #screenshots(): string[] {
+    return this.scene.frames
+      .map((frame) => frame.device?.source)
+      .filter((source): source is string => typeof source === 'string' && source.length > 0);
+  }
+
+  /** The cards the gallery shows. Rendering them is why this is awaited. */
+  galleryCards(): Promise<readonly GalleryCard[]> {
+    return this.gallery.cards();
+  }
+
+  /**
+   * Applies a template as **one** undoable command.
+   *
+   * `replaceDocument` rather than a write per path: the swap replaces the whole
+   * document, and §2.6's rule is that it lands on the same stack as dragging a
+   * slider — one entry, one undo.
+   */
+  async applyTemplate(id: string): Promise<PreparedTemplate> {
+    const prepared = await this.gallery.prepare(id);
+    const scene = JSON.parse(prepared.sceneJson) as Scene;
+
+    this.edit.apply({ t: 'replaceDocument', scene });
+    return prepared;
+  }
+
+  /**
+   * Proposes a palette from a screenshot, without writing anything.
+   *
+   * `null` where no frame names a screenshot yet — reported by the caller
+   * rather than guessed at, since there is nothing to read a palette from.
+   */
+  suggestPalette(assetPath?: string): Promise<PaletteSuggestion> | null {
+    const source = assetPath ?? defaultSource(this.edit);
+    return source === null ? null : this.palette.suggest(source);
   }
 
   get locale(): string {

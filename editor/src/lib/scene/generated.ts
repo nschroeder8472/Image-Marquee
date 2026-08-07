@@ -109,6 +109,12 @@ export type DiagnosticCode =
  * RFC 6901 JSON Pointer. Ordered so it can key a `BTreeMap` deterministically.
  */
 export type JsonPointer = string;
+/**
+ * `Deserialize` as well as `Serialize`, unlike the rest of the diagnostic
+ * types: a severity travels *back* across the WASM boundary on a contact-sheet
+ * row, because the browser exports one frame per call and the host holds the
+ * rows until the run ends. Nothing else here round-trips.
+ */
 export type Severity = 'error' | 'warning';
 /**
  * Where a concrete value came from. Drives the inspector's modified dot and
@@ -207,6 +213,17 @@ export type PatternKind = 'dots' | 'lines' | 'grid' | 'crosshatch';
 export type TextAlign = 'left' | 'center' | 'right';
 export type BoxFit = 'hug' | 'fixed' | 'full-width';
 /**
+ * A frosted panel behind a text block: a preset name, or the values it
+ * expands to.
+ *
+ * Same semantic/concrete pairing as [`Shadow`] and `Pose`, so §8.2's
+ * expansion-on-touch is a variant swap rather than a special case — and so a
+ * bundled template can say `"glass": "frosted"` instead of pinning numbers a
+ * user has no way to snap back to.
+ */
+export type Glass = GlassPreset | GlassSpec;
+export type GlassPreset = 'none' | 'frosted' | 'clear';
+/**
  * A drop shadow: a preset name, or the values it expands to.
  *
  * Same semantic/concrete pairing as `Pose` and `ColorRef`, so §8.2's
@@ -247,6 +264,17 @@ export type StringKey = string;
 export type Pose = PosePreset | PoseAngles;
 export type PosePreset =
   'flat' | 'tilt-left' | 'tilt-right' | 'iso-left' | 'iso-right' | 'hero-crop' | 'lean-back' | 'duo-stagger';
+/**
+ * A mirrored copy of the device below its own baseline: a preset name, or the
+ * values it expands to.
+ *
+ * A field on the device rather than an `Overlay`, though §12 calls it one:
+ * overlays are handed a rectangle and stack over a composed *background*,
+ * which happens before any element is emitted — so an overlay cannot know
+ * where the device is, and a reflection is defined entirely by that.
+ */
+export type Reflection = ReflectionPreset | ReflectionSpec;
+export type ReflectionPreset = 'none' | 'subtle' | 'mirror';
 export type Layout = LayoutPreset | CustomLayout;
 export type LayoutPreset = 'caption-top' | 'caption-bottom' | 'hero-crop';
 /**
@@ -517,9 +545,31 @@ export interface BoxSpec {
   fill?: ColorRef | null;
   fillOpacity?: number | null;
   fit?: BoxFit | null;
+  /**
+   * Frosts whatever is drawn behind the box (§12, Phase 7).
+   */
+  glass?: Glass | null;
   padding?: Inset | null;
   radius?: Dimension | null;
   shadow?: Shadow | null;
+}
+/**
+ * What glass adds to a box that already has a fill, a radius and a border.
+ *
+ * No tint field: `BoxSpec::fill` and `fill_opacity` already composite over the
+ * blurred backdrop, and a second colour painting the same pixels would be two
+ * controls for one outcome — with §2.4 obliging the inspector to show both.
+ */
+export interface GlassSpec {
+  /**
+   * Backdrop blur radius, in device pixels.
+   */
+  blur: number;
+  /**
+   * Brightness of the inner top edge — the highlight that makes a panel read
+   * as a pane of glass rather than a hole cut in the art.
+   */
+  rim: number;
 }
 /**
  * Four-sided inset in pixels: margins, padding, source trim.
@@ -565,6 +615,10 @@ export interface DeviceElement {
   pose?: Pose | null;
   position?: Position | null;
   /**
+   * The device mirrored below its own baseline (§12, Phase 7).
+   */
+  reflection?: Reflection | null;
+  /**
    * §8.3's stated range, single-sourced here for the same reason as the
    * pose angles: the inspector's slider reads it out of the schema.
    */
@@ -590,6 +644,20 @@ export interface BezelImage {
 export interface Glare {
   angle: Degrees;
   opacity: number;
+}
+export interface ReflectionSpec {
+  /**
+   * Space between the device's baseline and the reflection. Absent is flush.
+   */
+  gap?: Dimension | null;
+  /**
+   * How far the fade runs, as a fraction of the device's own height.
+   */
+  length: number;
+  /**
+   * Opacity where the reflection meets the device, 0–1. It fades from here.
+   */
+  strength: number;
 }
 export interface CustomLayout {
   captionAt: Position;

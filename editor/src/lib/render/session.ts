@@ -32,9 +32,24 @@ import type { AssetEntry, FontFaceEntry, ProjectBridge } from '../bridge';
 import type {
   ExportRequest,
   FromWorker,
+  PaletteSuggestion,
   PreviewRequest,
+  TemplateInfo,
   ToWorker,
 } from './protocol';
+
+/** A template wired to the project, with what became of its locks. */
+export interface AppliedTemplate {
+  /** The document to commit, as one undoable `replaceDocument`. */
+  sceneJson: string;
+  locksKept: string[];
+  /**
+   * Locks the new document has no room for — a shorter template over a longer
+   * project. Shown before the swap commits: a lock that vanishes silently is
+   * worse than a swap that asks first.
+   */
+  locksDropped: string[];
+}
 
 export interface SurfaceBinding {
   surfaceId: number;
@@ -148,6 +163,29 @@ export interface RenderSession {
    * describing why, not as a rejection.
    */
   validate(sceneJson: string): Promise<Diagnostic[]>;
+  /** The bundled starting points, for the gallery (§12, Phase 7). */
+  templates(): Promise<TemplateInfo[]>;
+  /**
+   * One template wired to this project's screenshots.
+   *
+   * Takes the current document because §8.5 says locked properties survive a
+   * template swap — the renderer carries their values across and reports the
+   * ones whose paths the new document has no room for.
+   */
+  applyTemplate(
+    id: string,
+    screenshots: string[],
+    currentSceneJson: string | null,
+  ): Promise<AppliedTemplate>;
+  /** A palette proposed from a screenshot the worker already holds. */
+  suggestPalette(asset: string): Promise<PaletteSuggestion>;
+  /** A small PNG of one frame of an arbitrary document — the gallery's cards. */
+  renderThumbnail(
+    sceneJson: string,
+    device: string,
+    locale: string,
+    frame: number,
+  ): Promise<Uint8Array>;
   onDiagnostics(listener: (items: Diagnostic[]) => void): Unsubscribe;
   /** Bounds and computed values, off every preview that finishes. */
   onPreviewMeta(listener: (meta: PreviewMeta) => void): Unsubscribe;
@@ -340,6 +378,9 @@ class WorkerRenderSession implements RenderSession {
           locale: request.locale,
           frame,
           seq: ++this.#seq,
+          // The sequential path exports one frame at a time; the review page is
+          // a property of a whole run, which the pool owns.
+          contact_sheet: false,
         });
         diagnostics.push(...exported.diagnostics);
 
@@ -384,6 +425,74 @@ class WorkerRenderSession implements RenderSession {
     }));
 
     return answer.diagnostics;
+  }
+
+  async templates(): Promise<TemplateInfo[]> {
+    const answer = await this.#ask('templatesListed', (seq) => ({ t: 'templates', seq }));
+
+    return answer.items;
+  }
+
+  async applyTemplate(
+    id: string,
+    screenshots: string[],
+    currentSceneJson: string | null,
+  ): Promise<AppliedTemplate> {
+    const answer = await this.#ask('templateApplied', (seq) => ({
+      t: 'applyTemplate',
+      seq,
+      id,
+      screenshots,
+      current_scene_json: currentSceneJson,
+    }));
+
+    return {
+      sceneJson: answer.scene_json,
+      locksKept: answer.locks_kept,
+      locksDropped: answer.locks_dropped,
+    };
+  }
+
+  /**
+   * A small PNG of one frame of an arbitrary document — what the gallery shows.
+   *
+   * The document is a parameter because a gallery previews a template *before*
+   * it is committed: rendering the editor's own scene would show what the user
+   * already has. The bytes are the review page's own thumbnail, so the gallery
+   * and the contact sheet reduce a frame the same way rather than twice.
+   *
+   * Rejects where the render produced nothing, which is a template that cannot
+   * be drawn — a picker must not offer a card it cannot fill.
+   */
+  async renderThumbnail(
+    sceneJson: string,
+    device: string,
+    locale: string,
+    frame: number,
+  ): Promise<Uint8Array> {
+    const exported = await this.#exportFrame({
+      scene_json: sceneJson,
+      device,
+      locale,
+      frame,
+      seq: ++this.#seq,
+      contact_sheet: true,
+    });
+
+    if (!exported.thumbnail) {
+      throw new Error(`frame ${frame} produced no thumbnail`);
+    }
+    return Uint8Array.from(exported.thumbnail);
+  }
+
+  async suggestPalette(asset: string): Promise<PaletteSuggestion> {
+    const answer = await this.#ask('paletteSuggested', (seq) => ({
+      t: 'suggestPalette',
+      seq,
+      asset,
+    }));
+
+    return answer.suggestion;
   }
 
   onDiagnostics(listener: (items: Diagnostic[]) => void): Unsubscribe {
@@ -507,11 +616,18 @@ class WorkerRenderSession implements RenderSession {
         return;
 
       case 'exportPng':
-        this.#finishExport(message.seq, { slug: message.slug, png: message.png });
+        this.#finishExport(message.seq, {
+          slug: message.slug,
+          png: message.png,
+          thumbnail: message.thumbnail,
+        });
         return;
 
       case 'expanded':
       case 'validated':
+      case 'templatesListed':
+      case 'templateApplied':
+      case 'paletteSuggested':
         this.#answer(message.seq, message);
         return;
 
@@ -549,7 +665,10 @@ class WorkerRenderSession implements RenderSession {
     waiting.reject(new Error(`request ${seq} failed: ${reason}`));
   }
 
-  #finishExport(seq: number, produced: { slug: string; png: ArrayBuffer }): void {
+  #finishExport(
+    seq: number,
+    produced: { slug: string; png: ArrayBuffer; thumbnail: number[] | undefined },
+  ): void {
     const waiting = this.#awaitingExport.get(seq);
     if (!waiting) {
       return;
@@ -606,6 +725,8 @@ class WorkerRenderSession implements RenderSession {
 interface ExportedFrame {
   slug: string;
   png: ArrayBuffer;
+  /** Present only when the request asked for one. */
+  thumbnail: number[] | undefined;
   diagnostics: Diagnostic[];
 }
 

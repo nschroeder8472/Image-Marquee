@@ -16,6 +16,9 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use web_sys::OffscreenCanvas;
 
+use marquee_render::contact;
+use marquee_scene::AssetRef;
+
 use crate::protocol::{ExportRequest, HostError, PreviewRequest};
 use crate::session::{MarqueeCore, deliver};
 use crate::surfaces::Surfaces;
@@ -118,6 +121,57 @@ impl MarqueeSession {
 
     pub fn validate(&mut self, scene_json: &str) -> Result<JsValue, JsValue> {
         encoded(&self.core.validate(scene_json))
+    }
+
+    /// The bundled starting points, compiled in like the device catalog — no
+    /// upload, no round trip to the server.
+    pub fn templates(&self) -> Result<JsValue, JsValue> {
+        encoded(&self.core.templates())
+    }
+
+    /// One template wired to this project's screenshots.
+    ///
+    /// `current_scene_json` is what keeps §8.5's locked properties alive across
+    /// the swap; pass `undefined` for a project with no document yet.
+    pub fn apply_template(
+        &self,
+        id: &str,
+        screenshots: Vec<String>,
+        current_scene_json: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let screenshots = screenshots
+            .iter()
+            .map(|path| {
+                AssetRef::new(path.clone())
+                    .map_err(|_| reported(HostError::malformed(format!("'{path}' is not a path"))))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let applied = self
+            .core
+            .apply_template(id, &screenshots, current_scene_json.as_deref())
+            .map_err(reported)?;
+        encoded(&applied)
+    }
+
+    /// A palette read off a screenshot the host has already uploaded.
+    pub fn suggest_palette(&mut self, asset: &str) -> Result<JsValue, JsValue> {
+        let asset = AssetRef::new(asset)
+            .map_err(|_| reported(HostError::malformed(format!("'{asset}' is not a path"))))?;
+
+        encoded(&self.core.suggest_palette(&asset).map_err(reported)?)
+    }
+
+    /// The review page, from rows the host collected across its export run.
+    ///
+    /// A whole run rather than a frame, because an export is driven one frame
+    /// at a time across a worker pool — there is no single response the
+    /// finished page could have ridden on.
+    pub fn contact_sheet(&self, entries: JsValue) -> Result<String, JsValue> {
+        let entries: Vec<contact::Entry> = serde_wasm_bindgen::from_value(entries)
+            .map_err(|error| reported(HostError::malformed(error.to_string())))?;
+
+        Ok(self.core.contact_sheet(&entries))
     }
 
     /// Parity with `/api/schema`, so the drawer's autocomplete works offline.

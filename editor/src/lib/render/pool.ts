@@ -25,7 +25,7 @@
 
 import type { FontFaceEntry, OutputTarget, ProjectBridge } from '../bridge';
 import type { Diagnostic } from '../scene/generated';
-import type { ToWorker, FromWorker } from './protocol';
+import type { ContactEntry, ToWorker, FromWorker } from './protocol';
 import type {
   ExportAllRequest,
   ExportProgress,
@@ -278,11 +278,17 @@ interface Slot {
   dead: boolean;
   /** Resolved by `ready`, or by death — `warm` must not wait on a corpse. */
   warmed: (() => void) | undefined;
+  /** An outstanding `contactSheet` request, settled by the reply or by death. */
+  sheet:
+    | { seq: number; resolve: (html: string) => void; reject: (error: Error) => void }
+    | undefined;
 }
 
 interface Job {
   seq: number;
   target: Queued;
+  /** What this frame's own render complained about, for the review page. */
+  said: Diagnostic[];
 }
 
 /** A frame waiting for a worker. `slug` is not known until one has rendered it. */
@@ -314,6 +320,14 @@ interface ActiveRun {
   writes: Promise<void>[];
   /** The first write that failed. Reported once, at the end. */
   failure: Error | undefined;
+  /**
+   * Review-page rows, one per rendered frame.
+   *
+   * Collected rather than streamed because the page is about the whole run, and
+   * frames arrive out of order from N workers — so they are sorted back into
+   * the matrix order before the page is built.
+   */
+  entries: ContactEntry[];
   settle: (outcome: Outcome) => void;
 }
 
@@ -390,6 +404,7 @@ class WorkerExportPool implements ExportPool {
       diagnostics: [],
       writes: [],
       failure: undefined,
+      entries: [],
       settle: () => {},
     };
     this.#active = run;
@@ -410,6 +425,14 @@ class WorkerExportPool implements ExportPool {
     if (run.failure) {
       throw run.failure;
     }
+
+    // After the writes, and only for a run that finished: a cancelled export
+    // has written part of a set, and a review page over half a matrix would
+    // describe a delivery nobody is making.
+    if (outcome.kind === 'done' && run.entries.length > 0) {
+      await this.#publishContactSheet(run);
+    }
+
     return { written: run.written, diagnostics: run.diagnostics };
   }
 
@@ -420,6 +443,8 @@ class WorkerExportPool implements ExportPool {
       slot.dead = true;
       slot.warmed?.();
       slot.warmed = undefined;
+      slot.sheet?.reject(new Error('the export was cancelled'));
+      slot.sheet = undefined;
       slot.worker.terminate();
     }
     this.#active?.settle({ kind: 'cancelled' });
@@ -428,7 +453,13 @@ class WorkerExportPool implements ExportPool {
   /** Spawns one worker, loads it, and resolves when its module is up. */
   #start(): Promise<void> {
     const worker = this.#spawn();
-    const slot: Slot = { worker, job: undefined, dead: false, warmed: undefined };
+    const slot: Slot = {
+      worker,
+      job: undefined,
+      dead: false,
+      warmed: undefined,
+      sheet: undefined,
+    };
     this.#slots.push(slot);
 
     worker.addEventListener('message', (event) => this.#receive(slot, event.data));
@@ -460,6 +491,11 @@ class WorkerExportPool implements ExportPool {
       case 'diagnostics':
         if (slot.job?.seq === message.seq) {
           this.#active?.diagnostics.push(...message.items);
+          // Also kept against the job: the review page marks a frame by the
+          // worst thing said about it, and a diagnostic pooled with every other
+          // frame's can no longer say which frame it was about. The CLI keeps
+          // the same two views for the same reason.
+          slot.job.said.push(...message.items);
         }
         return;
 
@@ -469,8 +505,28 @@ class WorkerExportPool implements ExportPool {
           return;
         }
         slot.job = undefined;
+        if (message.thumbnail && this.#active) {
+          this.#active.entries.push({
+            locale: job.target.locale,
+            device: job.target.device,
+            index: job.target.index,
+            caption: message.slug || null,
+            declared: message.declared,
+            actual: message.actual,
+            severity: worst(job.said),
+            thumbnail: message.thumbnail,
+          });
+        }
         this.#complete(job, message.slug, message.png);
         this.#pump();
+        return;
+      }
+
+      case 'contactSheetBuilt': {
+        if (slot.sheet?.seq === message.seq) {
+          slot.sheet.resolve(message.html);
+          slot.sheet = undefined;
+        }
         return;
       }
 
@@ -512,6 +568,11 @@ class WorkerExportPool implements ExportPool {
     slot.dead = true;
     slot.warmed?.();
     slot.warmed = undefined;
+    // A worker that dies holding a sheet request takes the promise with it.
+    // Nothing else settles this one — the reply can no longer arrive — and an
+    // export would hang on its last step with every screenshot already written.
+    slot.sheet?.reject(new Error(`the worker building the contact sheet stopped: ${reason}`));
+    slot.sheet = undefined;
     slot.worker.terminate();
 
     const job = slot.job;
@@ -602,7 +663,7 @@ class WorkerExportPool implements ExportPool {
 
   #dispatch(run: ActiveRun, slot: Slot, target: Queued): void {
     const seq = ++this.#seq;
-    slot.job = { seq, target };
+    slot.job = { seq, target, said: [] };
     slot.worker.postMessage({
       t: 'renderExport',
       req: {
@@ -611,9 +672,82 @@ class WorkerExportPool implements ExportPool {
         locale: target.locale,
         frame: target.index,
         seq,
+        contact_sheet: true,
       },
     });
   }
+
+  /**
+   * Builds the review page in a worker and writes it beside the screenshots.
+   *
+   * A failure here is reported as a diagnostic rather than thrown: the frames
+   * are already on the server and submittable, and losing an export over a
+   * page nobody has opened yet would be the wrong trade — the same rule the
+   * CLI applies to its own sheet.
+   */
+  async #publishContactSheet(run: ActiveRun): Promise<void> {
+    const slot = this.#slots.find((candidate) => !candidate.dead);
+    if (!slot) {
+      return;
+    }
+
+    // Matrix order, not arrival order: the page groups by locale and device,
+    // and rows that arrived as four workers happened to finish would scatter a
+    // set across the page.
+    const entries = [...run.entries].sort(
+      (left, right) =>
+        left.locale.localeCompare(right.locale) ||
+        left.device.localeCompare(right.device) ||
+        left.index - right.index,
+    );
+
+    try {
+      const html = await this.#buildContactSheet(slot, entries);
+      await this.#bridge.postContactSheet(html);
+    } catch (error) {
+      run.diagnostics.push(sheetFailed(error));
+    }
+  }
+
+  #buildContactSheet(slot: Slot, entries: ContactEntry[]): Promise<string> {
+    const seq = ++this.#seq;
+    return new Promise<string>((resolve, reject) => {
+      slot.sheet = { seq, resolve, reject };
+      slot.worker.postMessage({ t: 'contactSheet', seq, entries });
+    });
+  }
+}
+
+/**
+ * The worst thing said about one frame, or `null` where nothing was.
+ *
+ * The page marks an errored frame so a person can find it among forty
+ * thumbnails; a page that drew every frame as clean would be a preflight that
+ * never fails, which is worse than none. The CLI computes the same thing from
+ * the same severities.
+ */
+function worst(said: readonly Diagnostic[]): 'error' | 'warning' | null {
+  if (said.some((item) => item.severity === 'error')) {
+    return 'error';
+  }
+  return said.some((item) => item.severity === 'warning') ? 'warning' : null;
+}
+
+/**
+ * A review page that could not be written.
+ *
+ * A diagnostic rather than a thrown error: the frames are already on the
+ * server and submittable, and losing an export over a page nobody has opened
+ * would be the wrong trade. The CLI treats its own the same way.
+ */
+function sheetFailed(error: unknown): Diagnostic {
+  return {
+    severity: 'warning',
+    path: '',
+    code: { code: 'invalid-value' },
+    message: `the contact sheet could not be written: ${String(error)}`,
+    fix_hint: 'the screenshots themselves were exported',
+  } as Diagnostic;
 }
 
 /** One locale's whole matrix, in the order the sequential path used. */

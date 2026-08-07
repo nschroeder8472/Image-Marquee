@@ -1,0 +1,138 @@
+[
+  {
+    "id": "aurora",
+    "name": "Aurora",
+    "description": "Seeded mesh background, alternating captions, a soft reflection under each device.",
+    "license": "CC0-1.0",
+    "document": {
+      "version": 1,
+      "output": { "devices": ["iphone-6.9"], "naming": "fastlane" },
+      "theme": {
+        "palette": {
+          "bg": "#0B1020",
+          "accent": "#5B8CFF",
+          "text": "#FFFFFF",
+          "muted": "#9AA6C4"
+        },
+        "fallbacks": ["Noto Sans"]
+      },
+      "sheet": {
+        "continuous": false,
+        "background": {
+          "type": "mesh",
+          "seed": 4711,
+          "base": "@bg",
+          "blobs": [
+            { "color": "@accent", "at": "10% 20%", "r": "55%" },
+            { "color": "#8B5CF6", "at": "70% 80%", "r": "60%" }
+          ]
+        },
+        "overlays": [{ "type": "noise", "opacity": 0.05 }]
+      },
+      "defaults": {
+        "layout": "caption-top",
+        "caption": { "size": "auto", "maxLines": 2, "color": "@text" },
+        "device": {
+          "pose": "flat",
+          "scale": 0.82,
+          "shadow": "soft",
+          "reflection": "subtle"
+        }
+      },
+      "frames": [
+        { "caption": { "text": "Say something true" } },
+        { "layout": "caption-bottom", "caption": { "text": "Then show it working" } }
+      ]
+    }
+  },
+  {
+    "id": "spotlight",
+    "name": "Spotlight",
+    "description": "One dark radial pool of light, captions on frosted glass, devices turned slightly in.",
+    "license": "CC0-1.0",
+    "document": {
+      "version": 1,
+      "output": { "devices": ["iphone-6.9"], "naming": "fastlane" },
+      "theme": {
+        "palette": {
+          "bg": "#05070F",
+          "accent": "#F2B705",
+          "text": "#FFFFFF",
+          "muted": "#8A90A6"
+        },
+        "fallbacks": ["Noto Sans"]
+      },
+      "sheet": {
+        "continuous": false,
+        "background": {
+          "type": "radial-gradient",
+          "at": "center",
+          "r": "80%",
+          "stops": [
+            { "color": "#1B2340", "at": 0.0 },
+            { "color": "@bg", "at": 1.0 }
+          ]
+        }
+      },
+      "defaults": {
+        "layout": "caption-bottom",
+        "caption": {
+          "size": "auto",
+          "maxLines": 2,
+          "color": "@text",
+          "align": "center",
+          "box": {
+            "fill": "#FFFFFF",
+            "fillOpacity": 0.08,
+            "radius": "4%",
+            "padding": { "top": 28, "right": 36, "bottom": 28, "left": 36 },
+            "glass": "frosted"
+          }
+        },
+        "device": { "pose": "iso-left", "scale": 0.78, "shadow": "medium" }
+      },
+      "frames": [
+        { "caption": { "text": "Say something true" } },
+        { "layout": "hero-crop", "caption": { "text": "Then show it working" }, "device": { "pose": "flat", "scale": 1.1 } }
+      ]
+    }
+  },
+  {
+    "id": "panorama",
+    "name": "Panorama",
+    "description": "One gradient running across the whole set, so the frames read as a single strip in the store.",
+    "license": "CC0-1.0",
+    "document": {
+      "version": 1,
+      "output": { "devices": ["iphone-6.9"], "naming": "fastlane" },
+      "theme": {
+        "palette": {
+          "bg": "#101828",
+          "accent": "#22D3EE",
+          "text": "#F8FAFC",
+          "muted": "#94A3B8"
+        },
+        "fallbacks": ["Noto Sans"]
+      },
+      "sheet": {
+        "continuous": true,
+        "background": {
+          "type": "linear-gradient",
+          "angle": 12,
+          "stops": [
+            { "color": "@bg", "at": 0.0 },
+            { "color": "@accent", "at": 0.55 },
+            { "color": "@bg", "at": 1.0 }
+          ]
+        },
+        "overlays": [{ "type": "vignette", "intensity": 0.35, "radius": 0.85, "softness": 0.5 }]
+      },
+      "defaults": {
+        "layout": "caption-top",
+        "caption": { "size": "auto", "maxLines": 2, "color": "@text" },
+        "device": { "pose": "flat", "scale": 0.8, "shadow": "soft" }
+      },
+      "frames": [{ "caption": { "text": "Say something true" } }]
+    }
+  }
+]

@@ -52,14 +52,25 @@ pub(crate) fn emit<S: AssetSource>(
         None => procedural(pass, element, spec, &placement, at),
     };
 
+    let body = match projection.as_ref() {
+        Some(projection) => posed(flat, projection, thickness, bezel_colour(element, spec)),
+        None => rolled(flat, pose, placement.body),
+    };
+
     let mut ops = Vec::new();
+    // Under everything: the shadow lies *on* the surface, the reflection is
+    // *in* it, so the reflection goes down first.
+    if let Some(reflection_spec) = shadow::concrete_reflection(element.reflection.as_ref()) {
+        // Measured in the device's own space and then scaled by the fit, the
+        // same rule `bezelWidth` and `cornerRadius` follow — resolving it
+        // against the slot would put a percentage through the fit twice.
+        let gap = length(reflection_spec.gap, 0.0, spec.screen.w as f32) * placement.factor;
+        ops.extend(shadow::reflection(&body, placement.body, &reflection_spec, gap));
+    }
     if let Some(shadow_spec) = shadow::concrete(element.shadow.as_ref()) {
         ops.extend(cast_shadow(&shadow_spec, &placement, projection.as_ref()));
     }
-    ops.extend(match projection.as_ref() {
-        Some(projection) => posed(flat, projection, thickness, bezel_colour(element, spec)),
-        None => rolled(flat, pose, placement.body),
-    });
+    ops.extend(body);
 
     pass.bounds.insert(at.clone(), outline(&placement, projection.as_ref(), pose, thickness));
     ops
@@ -870,6 +881,75 @@ mod tests {
         let ops = emit(&mut pass, &element(r#"{"shadow":"contact"}"#), &a_device(), SLOT, &at());
 
         assert!(matches!(shadow_silhouette(&ops[0]), PathData::RoundedRect { .. }));
+    }
+
+    #[test]
+    fn a_reflection_is_drawn_before_the_device_it_mirrors() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        let ops = emit(&mut pass, &element(r#"{"reflection":"subtle"}"#), &a_device(), SLOT, &at());
+
+        assert!(
+            matches!(&ops[0], DrawOp::Layer { effect: LayerEffect::Fade { .. }, .. }),
+            "a reflection is under everything, or it is drawn over the device"
+        );
+    }
+
+    #[test]
+    fn a_reflection_is_drawn_under_the_shadow_that_lies_on_the_surface() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let json = r#"{"reflection":"subtle","shadow":"soft"}"#;
+
+        let ops = emit(&mut pass, &element(json), &a_device(), SLOT, &at());
+
+        assert!(matches!(&ops[0], DrawOp::Layer { effect: LayerEffect::Fade { .. }, .. }));
+        assert!(
+            matches!(shadow_silhouette(&ops[1]), PathData::RoundedRect { .. }),
+            "the shadow sits on the surface; the reflection is in it"
+        );
+    }
+
+    #[test]
+    fn a_device_without_a_reflection_emits_no_extra_layer() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        let ops = emit(&mut pass, &element("{}"), &a_device(), SLOT, &at());
+
+        assert!(
+            !ops.iter().any(|op| matches!(op, DrawOp::Layer { effect: LayerEffect::Fade { .. }, .. })),
+            "an absent reflection must cost nothing"
+        );
+    }
+
+    #[test]
+    fn a_reflection_mirrors_the_posed_body_rather_than_the_flat_one() {
+        // The reflection is taken from the composed group *after* the pose is
+        // applied, so a turned device is reflected turned. Reflecting the flat
+        // body would put a square-on copy under a tilted phone — the same
+        // defect the shadow had.
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let json =
+            r#"{"pose":{"rotateY":-25,"rotateX":6,"rotateZ":0,"focal":2000},"reflection":"mirror"}"#;
+
+        let ops = emit(&mut pass, &element(json), &a_device(), SLOT, &at());
+
+        let DrawOp::Layer { ops: outer, effect: LayerEffect::Fade { .. } } = &ops[0] else {
+            panic!("a reflection fades");
+        };
+        let DrawOp::Layer { ops: mirrored, effect: LayerEffect::Transform(_) } = &outer[0] else {
+            panic!("a reflection is a mirrored copy");
+        };
+        assert!(
+            mirrored.iter().any(|op| matches!(
+                op,
+                DrawOp::Layer { effect: LayerEffect::Warp(_), .. }
+            )),
+            "the mirrored group must be the posed device, warp and all"
+        );
     }
 
     #[test]

@@ -38,7 +38,11 @@ use marquee_scene::{DeviceCatalog, DeviceId, DeviceSpec, LocaleId, Scene};
 use serde::{Deserialize, Serialize};
 
 use crate::fs::fonts::{FONTS_DIR, FsFontProvider, bundled_face};
-use crate::fs::output::FsOutputSink;
+// `OUT_DIR` and `CONTACT_SHEET` come from the sink rather than being spelled
+// again here: `marquee render` writes the same two paths, and a third module
+// naming them itself is how the browser's page would end up somewhere the CLI
+// never looks.
+use crate::fs::output::{CONTACT_SHEET, FsOutputSink, OUT_DIR};
 use crate::serve::state::{Revision, Saved, ServeState, revision_of, write_atomic};
 
 /// Where §10 puts screenshots.
@@ -46,10 +50,6 @@ const SHOTS_DIR: &str = "shots";
 
 /// Where §11 puts translated captions.
 const STRINGS_DIR: &str = "strings";
-
-/// Where §10 puts exports. Named here only to check containment before the
-/// sink, which owns the layout below it.
-const OUT_DIR: &str = "out";
 
 /// What counts as an asset the editor can list and upload.
 const ASSET_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
@@ -316,6 +316,25 @@ pub async fn post_export(
                 .unwrap_or_else(|| "the frame could not be written".to_owned()),
         )),
     }
+}
+
+/// Writes the browser's review page where the CLI writes its own.
+///
+/// A route of its own rather than a shape of `/api/export`: that one runs the
+/// document's naming scheme to decide a directory, and the sheet belongs at the
+/// output root, above every locale. The body is HTML the WASM session built, so
+/// this writes bytes and decides nothing about them — the same division as
+/// every other write here.
+pub async fn post_contact_sheet(State(state): Shared, body: Bytes) -> Result<StatusCode, ApiError> {
+    let relative = format!("{OUT_DIR}/{CONTACT_SHEET}");
+    let path = state.resolve(&relative).map_err(ApiError::forbidden)?;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| ApiError::Internal(error.to_string()))?;
+    }
+    fs::write(&path, &body).map_err(|error| ApiError::Internal(error.to_string()))?;
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The document's own naming scheme, defaulted when it cannot be read — a
