@@ -215,6 +215,17 @@ pub enum LayerEffect {
     /// is `raster/`'s, for the same reason curve flattening is — it is the stage
     /// that knows the render scale, and this one is deliberately blind to it.
     Warp(Quad),
+    /// A linear alpha ramp down the y axis: `top_alpha` at `top`, `bottom_alpha`
+    /// at `bottom`, held constant beyond either end. What makes a reflection
+    /// fade out with distance instead of stopping at an edge.
+    ///
+    /// Carries its own extent in the parent's space rather than deriving one
+    /// from the group's bounds, and that is not incidental: slicing drops ops
+    /// from a group, so a ramp measured over whatever survived would move by
+    /// however much was cut. The same defect Phase 4 had to fix on `Warp`,
+    /// avoided here by naming the position outright and moving it in
+    /// [`Self::translated`] like the other two that do.
+    Fade { top: f32, bottom: f32, top_alpha: f32, bottom_alpha: f32 },
 }
 
 impl LayerEffect {
@@ -228,6 +239,8 @@ impl LayerEffect {
             Self::Transform(affine) => affine.map_rect(inner),
             // Whatever the group paints lands inside the quad, and nowhere else.
             Self::Warp(quad) => quad.bounds(),
+            // A ramp only ever removes ink. It cannot carry any outward.
+            Self::Fade { .. } => inner,
         }
     }
 
@@ -235,14 +248,18 @@ impl LayerEffect {
     ///
     /// `Blur` and `Opacity` do not depend on where the group is, and `Offset` is
     /// a delta rather than a place — those three move with their ops and need no
-    /// adjustment. The other two name a *position* in the parent's space: the
-    /// point a rotation turns about, and the quad a warp targets. Moving the ops
-    /// without moving those leaves the effect pointing at where the group used
-    /// to be, which is what slicing does to every frame after the first.
+    /// adjustment. The other three name a *position* in the parent's space: the
+    /// point a rotation turns about, the quad a warp targets, and the band a
+    /// fade ramps across. Moving the ops without moving those leaves the effect
+    /// pointing at where the group used to be, which is what slicing does to
+    /// every frame after the first.
     fn translated(self, dx: f32, dy: f32) -> Self {
         match self {
             Self::Transform(affine) => Self::Transform(affine.rebased(dx, dy)),
             Self::Warp(quad) => Self::Warp(quad.translated(dx, dy)),
+            Self::Fade { top, bottom, top_alpha, bottom_alpha } => {
+                Self::Fade { top: top + dy, bottom: bottom + dy, top_alpha, bottom_alpha }
+            }
             Self::Blur { .. } | Self::Opacity(_) | Self::Offset(_) => self,
         }
     }
@@ -271,6 +288,9 @@ impl LayerEffect {
             Self::Warp(quad) => {
                 if quad.bounds().intersects(target) { EVERYWHERE } else { NOWHERE }
             }
+            // Ink stays where it was drawn; the ramp only decides how much of it
+            // survives. Same answer as `Opacity`, for the same reason.
+            Self::Fade { .. } => target,
         }
     }
 }
@@ -620,7 +640,7 @@ impl DrawList {
 /// A `PushClip`/`PopClip` pair is kept only when something between them
 /// survives — an unbalanced clip would leak into the rest of the frame, and a
 /// balanced-but-empty one is work for nothing.
-fn retain_reaching(ops: &[DrawOp], rect: Rect) -> Vec<DrawOp> {
+pub(crate) fn retain_reaching(ops: &[DrawOp], rect: Rect) -> Vec<DrawOp> {
     let mut kept: Vec<DrawOp> = Vec::new();
     // Index into `kept` of each open clip, so an empty pair can be unwound.
     let mut open_clips: Vec<usize> = Vec::new();

@@ -5,13 +5,16 @@
 //! panorama span, because the only difference is the rectangle handed in.
 
 use marquee_scene::{
-    AssetRef, Background, ColorRef, Degrees, Dimension, GradientStop, ImageFit, JsonPointer,
-    MeshBlob, Overlay, Point, Rect, Rgba, ScrimDirection, Seed,
+    AssetRef, Background, ColorRef, Degrees, Dimension, Glass, GlassPreset, GlassSpec, GradientStop,
+    ImageFit, JsonPointer, MeshBlob, Overlay, Point, Rect, Rgba, ScrimDirection, Seed,
 };
 
 use crate::assets::AssetMeta;
 use crate::layout::geometry::point_in;
-use crate::layout::ir::{Affine, BlendMode, ColorStop, DrawOp, ImageAdjust, LayerEffect, Paint, PathData};
+use crate::layout::ir::{
+    Affine, BlendMode, ColorStop, DrawOp, ImageAdjust, LayerEffect, Paint, PathData,
+    retain_reaching,
+};
 use crate::prng::Prng;
 use crate::layout::{Pass, placeholder};
 use crate::ports::AssetSource;
@@ -99,6 +102,81 @@ pub(crate) fn with_overlays(surface: Vec<DrawOp>, overlays: &[Overlay], area: Re
         }
     }
     ops
+}
+
+/// Expands a glass panel's semantic form. `None` means "draw none".
+pub(crate) fn concrete_glass(glass: Option<&Glass>) -> Option<GlassSpec> {
+    match glass? {
+        Glass::Concrete(concrete) => Some(*concrete),
+        Glass::Preset(GlassPreset::None) => None,
+        Glass::Preset(GlassPreset::Frosted) => Some(GlassSpec { blur: 48.0, rim: 0.35 }),
+        Glass::Preset(GlassPreset::Clear) => Some(GlassSpec { blur: 12.0, rim: 0.15 }),
+    }
+}
+
+/// The frosted backdrop behind a box, and the highlight along its top edge.
+///
+/// `beneath` is re-emitted rather than sampled, and that is the whole design:
+/// `raster/` is stateless by decision — it never reads the pixmap drawn so far,
+/// which is what keeps slicing and every layer offscreen correct — so a
+/// backdrop blur has to be *drawn again*, clipped to the panel and blurred.
+/// The cost is that the ops under a glass panel appear twice in the draw list,
+/// bounded by whatever precedes the box in its frame.
+///
+/// Returns the ops that go **under** the box's own fill and border, which the
+/// caller emits next.
+pub(crate) fn glass(beneath: &[DrawOp], panel: PathData, spec: &GlassSpec) -> Vec<DrawOp> {
+    let sigma = spec.blur / 3.0;
+    // Only what can reach the panel is worth copying. A sheet-wide gradient
+    // behind a small caption box would otherwise be re-emitted whole and blurred
+    // over its whole extent, for the few hundred pixels the clip lets through.
+    // `retain_reaching` is the same filter slicing uses, so the two answer
+    // "can this op reach here" the same way.
+    let backdrop = retain_reaching(beneath, panel.bounds().inflated(sigma * 3.0));
+    if backdrop.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ops = vec![DrawOp::PushClip { path: panel, antialias: true }];
+    if spec.blur > 0.0 {
+        ops.push(DrawOp::Layer {
+            ops: backdrop,
+            // The schema's `blur` is a visual radius; a third of it is the
+            // conventional sigma, and it is the same conversion `shadow::cast`
+            // makes, so the two dials mean the same thing to an author.
+            effect: LayerEffect::Blur { sigma },
+        });
+    }
+    ops.push(DrawOp::PopClip);
+
+    if spec.rim > 0.0 {
+        ops.push(rim(panel, spec.rim));
+    }
+    ops
+}
+
+/// The bright inner edge that makes a panel read as a pane rather than a hole.
+///
+/// A gradient over the panel's own bounds rather than a stroked line: a rim
+/// that is one hairline wide disappears at the 0.25× preview scale, and §3.2's
+/// preview is meant to be a smaller version of the export rather than a
+/// different picture.
+fn rim(panel: PathData, strength: f32) -> DrawOp {
+    let bounds = panel.bounds();
+    let white = |alpha: f32| Rgba { r: 255, g: 255, b: 255, a: (alpha * 255.0).round() as u8 };
+
+    DrawOp::FillPath {
+        path: panel,
+        paint: Paint::LinearGradient {
+            stops: vec![
+                ColorStop { color: white(strength.clamp(0.0, 1.0)), at: 0.0 },
+                ColorStop { color: white(0.0), at: 0.5 },
+            ],
+            from: Point { x: bounds.x, y: bounds.y },
+            to: Point { x: bounds.x, y: bounds.y + bounds.h },
+        },
+        blend: BlendMode::Normal,
+    }
 }
 
 // -------------------------------------------------------------- primitives --
@@ -297,6 +375,90 @@ fn scrim(area: Rect, direction: ScrimDirection, strength: f32) -> DrawOp {
 mod tests {
     use super::*;
     use crate::layout::tests::{AREA, a_pass, no_assets, parse};
+
+    fn a_panel() -> PathData {
+        PathData::RoundedRect { rect: Rect::new(10.0, 20.0, 200.0, 80.0), radius: 8.0 }
+    }
+
+    fn beneath() -> Vec<DrawOp> {
+        vec![DrawOp::FillPath {
+            path: PathData::Rect(AREA),
+            paint: Paint::Solid(Rgba::OPAQUE_BLACK),
+            blend: BlendMode::Normal,
+        }]
+    }
+
+    fn glass_preset(json: &str) -> Glass {
+        serde_json::from_str(json).expect("fixture should parse")
+    }
+
+    #[test]
+    fn the_none_glass_preset_frosts_nothing() {
+        assert_eq!(concrete_glass(Some(&glass_preset("\"none\""))), None);
+    }
+
+    #[test]
+    fn a_glass_preset_expands_to_a_blur_and_a_rim() {
+        let spec = concrete_glass(Some(&glass_preset("\"frosted\""))).expect("frosted frosts");
+
+        assert!(spec.blur > 0.0 && spec.rim > 0.0);
+    }
+
+    #[test]
+    fn glass_over_nothing_draws_nothing() {
+        let ops = glass(&[], a_panel(), &GlassSpec { blur: 40.0, rim: 0.3 });
+
+        assert!(ops.is_empty(), "there is no backdrop to frost");
+    }
+
+    #[test]
+    fn a_glass_panel_redraws_what_is_beneath_it_blurred() {
+        let ops = glass(&beneath(), a_panel(), &GlassSpec { blur: 30.0, rim: 0.0 });
+
+        let DrawOp::Layer { ops: copied, effect: LayerEffect::Blur { sigma } } = &ops[1] else {
+            panic!("the backdrop must be re-emitted inside a blurred layer");
+        };
+        assert_eq!(copied, &beneath(), "raster/ cannot read pixels, so the ops are drawn again");
+        assert_eq!(*sigma, 10.0, "a visual radius is a third of it in sigma, as shadows are");
+    }
+
+    #[test]
+    fn the_frosted_copy_is_clipped_to_the_panel() {
+        let ops = glass(&beneath(), a_panel(), &GlassSpec { blur: 30.0, rim: 0.0 });
+
+        assert!(
+            matches!(&ops[0], DrawOp::PushClip { path, .. } if *path == a_panel()),
+            "the backdrop must not spill outside the box"
+        );
+        assert_eq!(ops[2], DrawOp::PopClip, "an unbalanced clip leaks into the rest of the frame");
+    }
+
+    #[test]
+    fn the_rim_is_drawn_after_the_clip_closes() {
+        let ops = glass(&beneath(), a_panel(), &GlassSpec { blur: 30.0, rim: 0.4 });
+
+        let closed = ops.iter().position(|op| *op == DrawOp::PopClip).expect("a clip closes");
+        let rim = ops.len() - 1;
+        assert!(rim > closed, "the highlight is on the pane, not behind it");
+        assert!(matches!(&ops[rim], DrawOp::FillPath { paint: Paint::LinearGradient { .. }, .. }));
+    }
+
+    #[test]
+    fn a_rimless_panel_draws_no_highlight() {
+        let ops = glass(&beneath(), a_panel(), &GlassSpec { blur: 30.0, rim: 0.0 });
+
+        assert_eq!(ops.len(), 3, "clip, backdrop, unclip — and nothing else: {ops:?}");
+    }
+
+    #[test]
+    fn a_blurless_panel_still_clips_and_still_rims() {
+        // `blur: 0` is a legal value the inspector's slider can reach, and it
+        // must not produce a zero-sigma layer for raster to allocate.
+        let ops = glass(&beneath(), a_panel(), &GlassSpec { blur: 0.0, rim: 0.4 });
+
+        assert!(!ops.iter().any(|op| matches!(op, DrawOp::Layer { .. })), "no empty blur: {ops:?}");
+        assert!(matches!(ops.last(), Some(DrawOp::FillPath { .. })));
+    }
 
     #[test]
     fn a_solid_background_is_one_fill_of_the_whole_area() {

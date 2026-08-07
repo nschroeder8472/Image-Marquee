@@ -73,6 +73,10 @@ pub struct RenderArgs {
     /// Render at quarter scale for a fast look. Not submittable (§5.5).
     #[arg(long)]
     pub preview: bool,
+
+    /// Skip the review page a run otherwise writes to `out/contact-sheet.html`.
+    #[arg(long)]
+    pub no_contact_sheet: bool,
 }
 
 #[derive(Args, Debug)]

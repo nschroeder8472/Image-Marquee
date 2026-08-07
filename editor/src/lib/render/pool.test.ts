@@ -6,6 +6,9 @@ import type { FromWorker, ToWorker } from './protocol';
 import { collectUploads, createExportPool, type AssetUpload } from './pool';
 import type { WorkerLike } from './session';
 
+/** What the fake worker returns for a `contactSheet` request. */
+const SHEET_HTML = '<!doctype html><html><body>contact sheet</body></html>';
+
 /**
  * A worker the test drives.
  *
@@ -29,6 +32,14 @@ class FakeWorker implements WorkerLike {
 
   postMessage(message: ToWorker): void {
     this.sent.push(message);
+    // The real worker answers this one straight away — it is a pure function
+    // over rows the pool already holds, with no rendering behind it. Left
+    // unanswered here, every finished run would hang on its last step.
+    if (message.t === 'contactSheet') {
+      queueMicrotask(() =>
+        this.answer({ t: 'contactSheetBuilt', seq: message.seq, html: SHEET_HTML }),
+      );
+    }
   }
 
   addEventListener(type: 'message', listener: (event: { data: FromWorker }) => void): void;
@@ -92,6 +103,11 @@ class FakeWorker implements WorkerLike {
       seq: job.seq,
       frame: job.frame,
       slug,
+      // As the real worker answers: a thumbnail whenever the request asked for
+      // one, which the pool always does.
+      thumbnail: [0x89, 0x50, 0x4e, 0x47],
+      declared: { w: 1320, h: 2868 },
+      actual: { w: 1320, h: 2868 },
       png: new ArrayBuffer(bytes),
     });
   }
@@ -133,6 +149,7 @@ function bridgeReturning(overrides: Partial<ProjectBridge> = {}): ProjectBridge 
     getFontBytes: vi.fn(async () => new ArrayBuffer(16)),
     getStrings: vi.fn(async () => '{}'),
     postExport: vi.fn(async () => {}),
+    postContactSheet: vi.fn(async () => {}),
     watchScene: vi.fn(() => () => {}),
     ...overrides,
   };
@@ -142,6 +159,7 @@ function bridgeReturning(overrides: Partial<ProjectBridge> = {}): ProjectBridge 
 function recorder(): { bridge: ProjectBridge; written: OutputTarget[] } {
   const written: OutputTarget[] = [];
   const bridge = bridgeReturning({
+    postContactSheet: vi.fn(async () => {}),
     postExport: vi.fn(async (target: OutputTarget) => {
       written.push(target);
     }),
@@ -254,6 +272,98 @@ describe('the export pool', () => {
       'iphone-6.9#0',
       'iphone-6.9#1',
     ]);
+  });
+
+  it('writes a review page once the whole matrix has landed', async () => {
+    const bridge = bridgeReturning();
+    const { pool, workers } = pooled({ limit: 2, bridge });
+    await pool.warm([]);
+
+    const running = pool.run(request(['iphone-6.9'], 2));
+    await drain(workers);
+    await running;
+
+    expect(bridge.postContactSheet).toHaveBeenCalledWith(SHEET_HTML);
+  });
+
+  /**
+   * Rows arrive in whatever order N workers happen to finish, and the page
+   * groups by locale and device — so a set scattered across the page is what
+   * arrival order would produce.
+   */
+  it('hands the page its rows in matrix order rather than arrival order', async () => {
+    const { pool, workers } = pooled({ limit: 2 });
+    await pool.warm([]);
+
+    const running = pool.run(request(['iphone-6.9', 'ipad-13'], 2));
+    await drain(workers);
+    await running;
+
+    const asked = workers
+      .flatMap((worker) => worker.sent)
+      .find((message) => message.t === 'contactSheet');
+    const rows = asked?.t === 'contactSheet' ? asked.entries : [];
+    expect(rows.map((row) => `${row.device}#${row.index}`)).toEqual([
+      'ipad-13#0',
+      'ipad-13#1',
+      'iphone-6.9#0',
+      'iphone-6.9#1',
+    ]);
+  });
+
+  /**
+   * §4.1: the browser and the CLI produce the same page for the same run. A
+   * page that drew every frame as clean would be a preflight that never fails,
+   * which is worse than not having one.
+   */
+  it('marks a frame on the page by the worst thing its render said', async () => {
+    const { pool, workers } = pooled({ limit: 1 });
+    await pool.warm([]);
+
+    const running = pool.run(request(['iphone-6.9'], 2));
+    workers[0]?.complain([
+      { severity: 'warning', path: '/frames/0/caption', code: { code: 'caption-overflow' }, message: 'tight' } as Diagnostic,
+    ]);
+    workers[0]?.finish();
+    workers[0]?.finish();
+    await running;
+
+    const asked = workers[0]?.sent.find((message) => message.t === 'contactSheet');
+    const rows = asked?.t === 'contactSheet' ? asked.entries : [];
+    expect(rows.map((row) => row.severity)).toEqual(['warning', null]);
+  });
+
+  it('writes no review page for a run that was cancelled part way', async () => {
+    const bridge = bridgeReturning();
+    const { pool, workers } = pooled({ limit: 2, bridge });
+    await pool.warm([]);
+
+    const running = pool.run(request(['iphone-6.9'], 4));
+    workers[0]?.finish();
+    pool.cancel();
+    await running;
+
+    // Half a matrix is not a delivery, and a page describing one would be a
+    // preflight for an export nobody is making.
+    expect(bridge.postContactSheet).not.toHaveBeenCalled();
+  });
+
+  it('reports a failed review page rather than losing the export to it', async () => {
+    const bridge = bridgeReturning({
+      postContactSheet: vi.fn(async () => {
+        throw new Error('disk full');
+      }),
+    });
+    const { pool, workers } = pooled({ limit: 1, bridge });
+    await pool.warm([]);
+
+    const running = pool.run(request(['iphone-6.9'], 1));
+    await drain(workers);
+    const summary = await running;
+
+    // The frames are already written and submittable.
+    expect(summary.written).toBe(1);
+    expect(summary.diagnostics.map((item) => item.severity)).toContain('warning');
   });
 
   it('keeps every worker busy rather than feeding them in turn', async () => {

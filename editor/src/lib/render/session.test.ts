@@ -98,6 +98,7 @@ function bridgeReturning(overrides: Partial<ProjectBridge> = {}): ProjectBridge 
     getFontBytes: vi.fn(async () => new ArrayBuffer(16)),
     getStrings: vi.fn(async () => '{}'),
     postExport: vi.fn(async () => {}),
+    postContactSheet: vi.fn(async () => {}),
     watchScene: vi.fn(() => () => {}),
     ...overrides,
   };
@@ -376,6 +377,10 @@ describe('exporting', () => {
           seq,
           frame,
           slug: `caption ${frame}`,
+          // The sequential path never asks for one.
+          thumbnail: undefined,
+          declared: { w: 1320, h: 2868 },
+          actual: { w: 1320, h: 2868 },
           png: new ArrayBuffer(64),
         });
       });

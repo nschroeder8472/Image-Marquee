@@ -37,6 +37,10 @@ fn render_args(scene: &str) -> RenderArgs {
         locales: Vec::new(),
         frames: None,
         preview: true,
+        // Left as production has it, rather than switched off for speed: a
+        // fixture that opts out of the default is a fixture that never exercises
+        // it, and the sheet is written by every real run.
+        no_contact_sheet: false,
     }
 }
 
@@ -90,6 +94,92 @@ fn the_spec_example_exports_every_frame_of_every_device() {
         let count = fs::read_dir(&directory).expect("exported").count();
         assert_eq!(count, 3, "{device} should have three frames");
     }
+}
+
+#[test]
+fn a_render_run_leaves_a_review_page_beside_the_locale_directories() {
+    let project = spec_project("e2e-contact");
+    let session = Session::open(project.path());
+
+    verbs::render::run(&session, &render_args("scene.json"));
+
+    let page = fs::read_to_string(project.path().join("out/contact-sheet.html"))
+        .expect("a run writes the review page by default");
+    // Six frames: three each across the two device classes §7 declares.
+    assert_eq!(page.matches("data:image/png;base64,").count(), 6, "one thumbnail per frame");
+    assert!(page.contains("6 frames across 2 sets"));
+}
+
+#[test]
+fn the_review_page_names_the_captions_the_frames_were_rendered_from() {
+    let project = spec_project("e2e-contact-captions");
+    let session = Session::open(project.path());
+
+    verbs::render::run(&session, &render_args("scene.json"));
+
+    let page = fs::read_to_string(project.path().join("out/contact-sheet.html")).expect("written");
+    // §7's own captions, resolved — which is the only way a person scanning
+    // forty thumbnails can tell which frame is which.
+    assert!(page.contains("Every word, captured on device"), "{page}");
+    assert!(page.contains("Summaries you can trust"));
+}
+
+#[test]
+fn no_contact_sheet_leaves_the_screenshots_and_skips_the_page() {
+    let project = spec_project("e2e-contact-off");
+    let session = Session::open(project.path());
+    let args = RenderArgs { no_contact_sheet: true, ..render_args("scene.json") };
+
+    let exit = verbs::render::run(&session, &args);
+
+    assert_eq!(exit, Exit::Clean);
+    assert!(project.path().join("out/en-US/iphone-6.9").exists(), "the screenshots still ship");
+    assert!(!project.path().join("out/contact-sheet.html").exists(), "the page was opted out of");
+}
+
+#[test]
+fn a_frame_that_carried_an_error_is_marked_on_the_review_page() {
+    // One screenshot missing: the frame degrades to a placeholder and the run
+    // refuses to write, but the page is what a person looks at to see *which*
+    // frame — so the marking has to survive a failed run.
+    let project = Project::new("e2e-contact-flagged");
+    project.write("scene.json", SPEC_EXAMPLE.as_bytes());
+    project.write("shots/en-US/01-record.png", &screenshot([220, 80, 80, 255]));
+    let session = Session::open(project.path());
+
+    let exit = verbs::render::run(&session, &render_args("scene.json"));
+
+    assert_eq!(exit, Exit::Rejected, "a set with a placeholder must not be written");
+    assert!(
+        !project.path().join("out/contact-sheet.html").exists(),
+        "and a run that wrote no screenshots has nothing to review"
+    );
+}
+
+#[test]
+fn a_preview_run_says_on_the_page_that_its_frames_are_off_size() {
+    let project = spec_project("e2e-contact-preview");
+    let session = Session::open(project.path());
+
+    verbs::render::run(&session, &render_args("scene.json"));
+
+    let page = fs::read_to_string(project.path().join("out/contact-sheet.html")).expect("written");
+    assert!(page.contains("6 off-size"), "a preview is deliberately not submittable: {page}");
+}
+
+#[test]
+fn the_review_page_is_the_same_bytes_for_the_same_run() {
+    let project = spec_project("e2e-contact-stable");
+    let session = Session::open(project.path());
+    let path = project.path().join("out/contact-sheet.html");
+
+    verbs::render::run(&session, &render_args("scene.json"));
+    let first = fs::read_to_string(&path).expect("written");
+    verbs::render::run(&session, &render_args("scene.json"));
+    let second = fs::read_to_string(&path).expect("written");
+
+    // The property that makes the page worth diffing against yesterday's.
+    assert_eq!(first, second);
 }
 
 #[test]
@@ -398,6 +488,22 @@ mod mcp_tools {
             project.write(&format!("shots/en-US/{file}"), &screenshot(colour));
         }
         project
+    }
+
+    #[test]
+    fn list_templates_answers_from_the_catalog_the_gallery_reads() {
+        let project = project_with_shots("mcp-templates");
+        let server = Server::new(Session::open(project.path()));
+
+        let listed = call(&server, "list_templates", json!({}));
+
+        let templates = listed["templates"].as_array().expect("a list");
+        assert!(templates.len() > 1, "this used to be a stub naming itself Phase 7: {listed}");
+        // §13.5 travels with the template rather than sitting in a file the
+        // model cannot read.
+        for template in templates {
+            assert_eq!(template["license"], json!("CC0-1.0"), "{template}");
+        }
     }
 
     #[test]

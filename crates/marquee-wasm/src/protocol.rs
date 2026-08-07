@@ -12,7 +12,9 @@
 
 use std::collections::BTreeMap;
 
-use marquee_scene::{ConcreteValue, DeviceId, Diagnostic, LocaleId, Provenance, Rect};
+use marquee_scene::{
+    ConcreteValue, DeviceId, Diagnostic, JsonPointer, LocaleId, Provenance, Rect, SizePx, Suggestion,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -55,6 +57,14 @@ pub struct ExportRequest {
     pub locale: LocaleId,
     pub frame: usize,
     pub seq: u32,
+    /// Encode a review-page thumbnail from this frame's pixmap while it exists.
+    ///
+    /// Per frame rather than per run because that is what an export *is* here:
+    /// the host drives one frame per call across a worker pool, so there is no
+    /// single response the finished page could ride on. The host collects the
+    /// thumbnails and asks for the page once at the end.
+    #[serde(default)]
+    pub contact_sheet: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -72,7 +82,46 @@ pub struct ExportResponse {
     /// different file from the CLI's and would skip §5.5's alpha-flatten and
     /// sRGB guarantees.
     pub png: Vec<u8>,
+    /// A `contact::THUMB_SCALE` PNG of the same pixmap, when the request asked
+    /// for one. Encoded here rather than downscaled in the host, so the browser
+    /// and the CLI put the same picture on the same page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<Vec<u8>>,
+    /// What the store requires for this device class, so the host can report a
+    /// frame that came out off-size without a second catalog lookup.
+    pub declared: SizePx,
+    pub actual: SizePx,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// One starting point, as the gallery lists it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TemplateInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// SPDX identifier — `CC0-1.0` for everything bundled (§13.5). Carried to
+    /// the picker rather than left in a file, so someone choosing a template
+    /// can see what they are allowed to do with it.
+    pub license: String,
+    pub frames: usize,
+}
+
+/// A template wired to the project, with what became of its locks.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AppliedResponse {
+    /// The document to commit, as one undoable `replaceDocument`.
+    pub scene_json: String,
+    pub locks_kept: Vec<JsonPointer>,
+    /// Locks whose paths the new document has no room for — a shorter template
+    /// applied over a longer project. Shown before the swap commits, because a
+    /// lock that vanishes silently is worse than a swap that asks first.
+    pub locks_dropped: Vec<JsonPointer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PaletteResponse {
+    pub suggestion: Suggestion,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

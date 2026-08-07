@@ -19,7 +19,7 @@ mod warp;
 
 use marquee_scene::{Diagnostic, DiagnosticCode, JsonPointer, Outcome, Point, Rect, SizePx};
 use tiny_skia::{
-    BlendMode, FillRule, IntRect, Mask, Paint, Pixmap, PixmapPaint, Transform,
+    BlendMode, FillRule, IntRect, Mask, Paint, Pixmap, PixmapPaint, PremultipliedColorU8, Transform,
 };
 
 use crate::assets::AssetCache;
@@ -264,6 +264,18 @@ impl<S: AssetSource> Pass<'_, S> {
                 let placement = transform.pre_concat(paint::to_transform(affine)).pre_concat(back);
                 (PixmapPaint::default(), placement)
             }
+            // The ramp's ends are frame-space coordinates, so they go through
+            // the same transform the group's own ops were drawn under — which
+            // is `local`, already offset to the offscreen's origin.
+            LayerEffect::Fade { top, bottom, top_alpha, bottom_alpha } => {
+                let at = |y: f32| {
+                    let mut point = [tiny_skia::Point::from_xy(0.0, y)];
+                    local.map_points(&mut point);
+                    point[0].y
+                };
+                fade(&mut offscreen, at(top), at(bottom), top_alpha, bottom_alpha);
+                (PixmapPaint::default(), Transform::identity())
+            }
         };
 
         target.draw_pixmap(area.left(), area.top(), offscreen.as_ref(), &paint, placement, self.clips.last());
@@ -393,6 +405,49 @@ fn too_large(area: IntRect) -> Diagnostic {
 ///
 /// The vector, not the point: a translation must not pick up the render
 /// transform's own origin shift.
+/// Multiplies a pixmap's alpha by a vertical linear ramp: `top_alpha` at `top`,
+/// `bottom_alpha` at `bottom`, held constant beyond either end.
+///
+/// Row by row rather than pixel by pixel, because the ramp is a function of y
+/// alone. The channels are scaled together — the pixmap is premultiplied, so
+/// scaling all four by one factor is what preserves the invariant — and the
+/// arithmetic is integer, so the same group fades to the same bytes on every
+/// platform (constraint #3).
+fn fade(pixmap: &mut Pixmap, top: f32, bottom: f32, top_alpha: f32, bottom_alpha: f32) {
+    let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
+    let span = bottom - top;
+    let pixels = pixmap.pixels_mut();
+
+    for row in 0..height {
+        // The row's centre: a ramp one pixel tall should be sampled where the
+        // pixel actually is, not at the edge it starts on.
+        let y = row as f32 + 0.5;
+        let along = if span.abs() < f32::EPSILON {
+            // A zero-height ramp is a hard edge at `top`.
+            if y < top { 0.0 } else { 1.0 }
+        } else {
+            ((y - top) / span).clamp(0.0, 1.0)
+        };
+
+        let alpha = (top_alpha + (bottom_alpha - top_alpha) * along).clamp(0.0, 1.0);
+        let factor = (alpha * 255.0).round() as u32;
+        if factor == 255 {
+            continue;
+        }
+
+        let scale = |channel: u8| ((channel as u32 * factor + 127) / 255) as u8;
+        for pixel in &mut pixels[row * width..row * width + width] {
+            *pixel = PremultipliedColorU8::from_rgba(
+                scale(pixel.red()),
+                scale(pixel.green()),
+                scale(pixel.blue()),
+                scale(pixel.alpha()),
+            )
+            .expect("scaling every channel of a premultiplied pixel keeps it premultiplied");
+        }
+    }
+}
+
 fn moved(by: Point, transform: Transform) -> Transform {
     Transform::from_translate(
         transform.sx * by.x + transform.kx * by.y,
@@ -504,6 +559,79 @@ mod tests {
             render(&frame(Vec::new()), 0.0, &FontSet::default(), &AssetCache::new(NoAssets));
 
         assert!(outcome.output.is_none() && outcome.has_errors());
+    }
+
+    fn faded(top: f32, bottom: f32) -> Vec<DrawOp> {
+        vec![DrawOp::Layer {
+            ops: vec![fill(Rect::new(0.0, 0.0, 40.0, 40.0), WHITE)],
+            effect: LayerEffect::Fade { top, bottom, top_alpha: 1.0, bottom_alpha: 0.0 },
+        }]
+    }
+
+    #[test]
+    fn a_fade_starts_at_its_near_value() {
+        let pixmap = rendered(faded(0.0, 40.0));
+
+        // Not exactly 255: rows are sampled at their centres, so the first row
+        // sits half a pixel into a forty-pixel ramp. Asserting 255 here would
+        // be asserting edge sampling, which puts a one-pixel band at full
+        // strength that the ramp does not actually have.
+        assert!(alpha(&pixmap, 20, 0) >= 250, "got {}", alpha(&pixmap, 20, 0));
+    }
+
+    #[test]
+    fn a_fade_reaches_nothing_at_its_far_end() {
+        let pixmap = rendered(faded(0.0, 40.0));
+
+        assert_eq!(alpha(&pixmap, 20, 39), 3, "the last row is one step short of gone");
+    }
+
+    #[test]
+    fn a_fade_falls_off_monotonically() {
+        let pixmap = rendered(faded(0.0, 40.0));
+
+        let column: Vec<u8> = (0..40).map(|y| alpha(&pixmap, 20, y)).collect();
+        assert!(
+            column.windows(2).all(|pair| pair[0] >= pair[1]),
+            "a linear ramp never brightens: {column:?}"
+        );
+    }
+
+    #[test]
+    fn a_fade_holds_its_near_value_above_the_ramp() {
+        // The ramp starts halfway down, so everything above it is undimmed.
+        let pixmap = rendered(faded(20.0, 40.0));
+
+        assert_eq!(alpha(&pixmap, 20, 5), 255);
+        assert_eq!(alpha(&pixmap, 20, 15), 255);
+        assert!(alpha(&pixmap, 20, 30) < 255, "and the ramp still runs below it");
+    }
+
+    #[test]
+    fn a_fade_scales_with_the_render_scale() {
+        // The ramp is stated in frame coordinates, so at half scale the same
+        // fraction of the group must be at the same brightness — otherwise a
+        // preview would show a reflection the export does not have.
+        let full = rendered_at(faded(0.0, 40.0), 1.0);
+        let half = rendered_at(faded(0.0, 40.0), 0.5);
+
+        let at_full = alpha(&full, 20, 20);
+        let at_half = alpha(&half, 10, 10);
+        assert!(
+            at_full.abs_diff(at_half) <= 8,
+            "the same point of the ramp: {at_full} at 1x, {at_half} at 0.5x"
+        );
+    }
+
+    #[test]
+    fn a_fade_keeps_the_colours_it_dims() {
+        let pixmap = rendered(faded(0.0, 40.0));
+
+        // Premultiplied, so red falls with alpha rather than staying at 255 —
+        // what matters is that the two stay in step, or the group tints as it
+        // fades.
+        let (alpha, red) = (alpha(&pixmap, 20, 20), red(&pixmap, 20, 20));
+        assert_eq!(alpha, red, "a white group must fade to white, not to a colour");
     }
 
     #[test]

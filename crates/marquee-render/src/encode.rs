@@ -66,6 +66,37 @@ pub fn png(pixmap: &Pixmap, profile: &ComplianceProfile) -> Outcome<Vec<u8>> {
     }
 }
 
+/// RFC 4648 base64, standard alphabet with padding.
+///
+/// Twenty lines against a dependency in a workspace that pins every crate
+/// exactly — and the algorithm is published, which a crate's implementation is
+/// not. The same trade this workspace made for its PRNG.
+///
+/// Here rather than in a driver because two of them need it: §9.2's MCP tools
+/// return preview PNGs as text, and [`crate::contact`] embeds thumbnails as
+/// data URIs. A second copy is the drift a private helper always eventually
+/// causes.
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = chunk.iter().enumerate().fold(0u32, |acc, (index, byte)| {
+            acc | (*byte as u32) << (16 - 8 * index)
+        });
+        for slot in 0..4 {
+            if slot <= chunk.len() {
+                let index = (triple >> (18 - 6 * slot)) & 0x3F;
+                encoded.push(ALPHABET[index as usize] as char);
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    encoded
+}
+
 fn write(pixmap: &Pixmap, backdrop: Rgb) -> Result<Vec<u8>, png::EncodingError> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, pixmap.width(), pixmap.height());
@@ -115,6 +146,27 @@ mod tests {
         let mut pixmap = Pixmap::new(width, height).expect("allocates");
         pixmap.fill(color);
         pixmap
+    }
+
+    /// Checked against RFC 4648's own test vectors, including both padding
+    /// lengths — the two cases a hand-rolled encoder gets wrong.
+    #[test]
+    fn base64_matches_the_rfc_4648_vectors() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foob"), "Zm9vYg==");
+        assert_eq!(base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    /// High bytes are what a PNG is made of, and a sign error here would only
+    /// show up as an image a client cannot decode.
+    #[test]
+    fn base64_survives_bytes_with_the_top_bit_set() {
+        assert_eq!(base64(&[0xFF, 0xFE, 0xFD]), "//79");
+        assert_eq!(base64(&[0x89, b'P', b'N', b'G']), "iVBORw==");
     }
 
     fn profile(width: u32, height: u32) -> ComplianceProfile {

@@ -47,6 +47,19 @@ function fakeSession() {
       throw new Error('expandAt is not part of this test');
     }),
     validate: vi.fn<RenderSession['validate']>(async () => []),
+    renderThumbnail: vi.fn<RenderSession['renderThumbnail']>(async () => new Uint8Array([0x89])),
+    templates: vi.fn<RenderSession['templates']>(async () => []),
+    applyTemplate: vi.fn<RenderSession['applyTemplate']>(async () => ({
+      sceneJson: '{}',
+      locksKept: [],
+      locksDropped: [],
+    })),
+    suggestPalette: vi.fn<RenderSession['suggestPalette']>(async () => ({
+      bg: { color: '#000000', source: 'dominant' },
+      text: { color: '#FFFFFF', source: 'contrast' },
+      accent: { color: '#5B8CFF', source: 'accent' },
+      muted: { color: '#888888', source: 'contrast' },
+    })),
     onDiagnostics: vi.fn((listener: (items: Diagnostic[]) => void) => {
       watchers.diagnostics.push(listener);
       return () => {};
@@ -92,6 +105,7 @@ function fakeBridge(overrides: Partial<ProjectBridge> = {}) {
     getFontBytes: vi.fn(async () => new ArrayBuffer(8)),
     getStrings: vi.fn(async () => '{}'),
     postExport: vi.fn(async () => {}),
+    postContactSheet: vi.fn(async () => {}),
     watchScene: vi.fn((listener: (change: SceneChanged) => void) => {
       watchers.push(listener);
       return () => {};

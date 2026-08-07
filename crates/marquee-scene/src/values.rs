@@ -98,6 +98,10 @@ string_newtype! {
     FamilyName
 }
 string_newtype! {
+    /// Identifies a bundled or user-supplied template, e.g. `aurora`.
+    TemplateId
+}
+string_newtype! {
     /// Key into `strings/{locale}.json` for a localized caption.
     StringKey
 }

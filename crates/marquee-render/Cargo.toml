@@ -12,6 +12,9 @@ image = { version = "0.25.9", default-features = false, features = ["png", "jpeg
 marquee-scene = { path = "../marquee-scene" }
 png = "0.18.1"
 rustybuzz = { version = "0.20.1", default-features = false, features = ["std"] }
+# `contact::Entry` crosses the WASM boundary, so it is deserialized as well as
+# built in-crate.
+serde.workspace = true
 # `font_request` walks the serialized document rather than the typed tree, so
 # the schema cannot outgrow it. That walk is why this is a dependency and not a
 # dev-dependency.
@@ -20,4 +23,3 @@ tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
 
 [dev-dependencies]
-serde.workspace = true

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use marquee_scene::{
     AssetRef, BoxFit, BoxSpec, ColorRef, ConcreteValue, Degrees, Diagnostic, DiagnosticCode,
-    Dimension, FontRef, FontSpec, GradientStop, Inset, JsonPointer, Point, Rect, Rgba, Stroke,
-    TextAlign, TextBlock, TextFill,
+    Dimension, FontRef, FontSpec, GlassSpec, GradientStop, Inset, JsonPointer, Point, Rect, Rgba,
+    Stroke, TextAlign, TextBlock, TextFill,
 };
 
 use crate::fonts::{ClusterFont, ColorGlyphs, FontId, FontSet, PositionedGlyph, Shaper, TextRun};
@@ -21,7 +21,7 @@ use crate::layout::ir::{
     Affine, BlendMode, ColorStop, DrawOp, GlyphColor, GlyphRun, GlyphStroke, ImageAdjust,
     LayerEffect, Paint, PathData,
 };
-use crate::layout::{Pass, shadow};
+use crate::layout::{Pass, background, shadow};
 use crate::ports::AssetSource;
 
 /// The floor `autoFit` will not go below. Smaller than this is unreadable at
@@ -591,6 +591,28 @@ fn box_ops<S: AssetSource>(
 
     pass.bounds.insert(at.child("box"), rect);
     ops
+}
+
+/// The panel a glass box frosts, once [`emit`] has laid the block out.
+///
+/// Reads the rectangle back out of `pass.bounds` rather than recomputing it:
+/// `box_ops` has just published it, and deriving where the box is a second time
+/// is a second definition to keep in step.
+///
+/// Separate from [`emit`] because the backdrop is not the block's to draw. What
+/// goes under a glass panel is everything the *frame* has emitted so far, which
+/// only the caller can see.
+pub(crate) fn glass_panel<S: AssetSource>(
+    pass: &Pass<'_, S>,
+    block: &TextBlock,
+    at: &JsonPointer,
+) -> Option<(PathData, GlassSpec)> {
+    let spec = block.r#box.as_ref()?;
+    let glass = background::concrete_glass(spec.glass.as_ref())?;
+    let rect = *pass.bounds.get(&at.child("box"))?;
+    let radius = spec.radius.and_then(|radius| radius.to_px(rect.h)).unwrap_or(0.0);
+
+    Some((PathData::RoundedRect { rect, radius }, glass))
 }
 
 fn box_rect(spec: &BoxSpec, text: Rect, padding: Inset, slot: Rect) -> Rect {

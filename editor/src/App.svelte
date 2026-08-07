@@ -7,11 +7,19 @@
   import ConflictPrompt from './lib/ui/ConflictPrompt.svelte';
   import Diagnostics from './lib/ui/Diagnostics.svelte';
   import Filmstrip from './lib/ui/Filmstrip.svelte';
+  import Gallery from './lib/ui/Gallery.svelte';
+  import PalettePrompt from './lib/ui/PalettePrompt.svelte';
   import Keymap from './lib/ui/Keymap.svelte';
   import Toolbar from './lib/ui/Toolbar.svelte';
 
   let editor = $state<Editor | undefined>(undefined);
   let failure = $state<string | undefined>(undefined);
+  /**
+   * One panel at a time. Both render in the preview worker, and two open at
+   * once would queue a gallery's renders behind a palette's decode for no
+   * benefit — there is one thing a person is doing.
+   */
+  let panel = $state<'gallery' | 'palette' | undefined>(undefined);
 
   $effect(() => {
     let started: Editor | undefined;
@@ -32,7 +40,16 @@
   <p class="failure">The project could not be opened: {failure}</p>
 {:else if editor}
   <Keymap {editor} />
-  <Toolbar {editor} />
+  <Toolbar
+    {editor}
+    onopenGallery={() => (panel = panel === 'gallery' ? undefined : 'gallery')}
+    onopenPalette={() => (panel = panel === 'palette' ? undefined : 'palette')}
+  />
+  {#if panel === 'gallery'}
+    <Gallery {editor} onclose={() => (panel = undefined)} />
+  {:else if panel === 'palette'}
+    <PalettePrompt {editor} onclose={() => (panel = undefined)} />
+  {/if}
   {#if editor.historyLost}
     <p class="notice" role="status">
       The undo history was cleared because the document was replaced

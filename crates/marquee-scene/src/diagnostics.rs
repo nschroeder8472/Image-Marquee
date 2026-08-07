@@ -7,7 +7,7 @@
 //! the CLI turns into an exit code and the MCP layer turns into paths.
 
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::values::{JsonPointer, SizePx};
 
@@ -98,7 +98,11 @@ impl Diagnostic {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+/// `Deserialize` as well as `Serialize`, unlike the rest of the diagnostic
+/// types: a severity travels *back* across the WASM boundary on a contact-sheet
+/// row, because the browser exports one frame per call and the host holds the
+/// rows until the run ends. Nothing else here round-trips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Severity {
     Error,

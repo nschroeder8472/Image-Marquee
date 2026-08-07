@@ -57,6 +57,22 @@ pub struct Analysis {
     pub accent: Option<Rgba>,
 }
 
+impl From<&Analysis> for marquee_scene::ColorSample {
+    /// What the domain needs to propose a palette, and nothing else.
+    ///
+    /// The conversion lives on this side because the dependency runs this way:
+    /// `marquee-scene` cannot import a renderer, and *which* colour becomes
+    /// `bg` is document vocabulary rather than pixel work. Counting the pixels
+    /// stays here; naming them is `palette`'s.
+    fn from(analysis: &Analysis) -> Self {
+        Self {
+            dominant: analysis.dominant.clone(),
+            accent: analysis.accent,
+            dark: analysis.dark,
+        }
+    }
+}
+
 /// Reads a decoded screenshot into the summary §9.2's tool returns.
 pub fn analyze(bitmap: &Bitmap) -> Analysis {
     let pixels: Vec<Rgba> = bitmap

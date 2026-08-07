@@ -14,7 +14,7 @@ use marquee_render::ports::{FontProvider, OutputSink, OutputTarget};
 use marquee_render::{FontSet, encode, raster};
 use marquee_scene::{
     AssetRef, ComplianceProfile, DeviceId, Diagnostic, JsonPointer, LocaleId, MergePatch,
-    NamingScheme, RawScene, Scene, ScenePath, SceneStore, Severity, SizePx,
+    NamingScheme, RawScene, Scene, ScenePath, SceneStore, Severity, SizePx, TemplateCatalog,
     apply_patch, parse_scene,
 };
 use serde_json::{Value, json};
@@ -53,7 +53,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_templates",
-        description: "Named starting points a scene can be drafted from.",
+        description: "Named starting points a scene can be drafted from, with their licences.",
         schema: no_arguments,
     },
     Tool {
@@ -244,15 +244,20 @@ fn devices(session: &Session) -> Value {
 /// §12 puts the template gallery in Phase 7. Reporting the one that exists
 /// beats a stub that 404s — a model told the server is broken stops using it.
 fn templates() -> Value {
-    json!({
-        "templates": [{
-            "name": "starter",
-            "description": "The three-frame scaffold `marquee init` writes: \
-                            caption-top, caption-bottom, hero-crop.",
-            "frames": 3,
-        }],
-        "note": "The template gallery is Phase 7. This build ships one starting point.",
-    })
+    let listed: Vec<Value> = TemplateCatalog::bundled()
+        .all()
+        .map(|template| {
+            json!({
+                "id": template.id.as_str(),
+                "name": template.name,
+                "description": template.description,
+                "license": template.license,
+                "frames": template.frames(),
+            })
+        })
+        .collect();
+
+    json!({ "templates": listed })
 }
 
 fn fonts(session: &Session) -> Value {
@@ -508,7 +513,7 @@ fn render(session: &Session, arguments: &Value, full_matrix: bool) -> Result<Val
                     "locale": locale.as_str(),
                     "device": device.as_str(),
                     "frame": index,
-                    "png_base64": base64(&bytes),
+                    "png_base64": encode::base64(&bytes),
                 })),
             }
         }
@@ -664,56 +669,9 @@ fn scaled(frame: SizePx, scale: f32) -> SizePx {
     }
 }
 
-/// RFC 4648 base64, standard alphabet with padding.
-///
-/// Twenty lines against a dependency in a binary that pins every crate
-/// exactly — and the algorithm is published, which a crate's implementation is
-/// not. The same trade this workspace made for its PRNG.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let triple = chunk.iter().enumerate().fold(0u32, |acc, (index, byte)| {
-            acc | (*byte as u32) << (16 - 8 * index)
-        });
-        for slot in 0..4 {
-            if slot <= chunk.len() {
-                let index = (triple >> (18 - 6 * slot)) & 0x3F;
-                encoded.push(ALPHABET[index as usize] as char);
-            } else {
-                encoded.push('=');
-            }
-        }
-    }
-    encoded
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Checked against RFC 4648's own test vectors, including both padding
-    /// lengths — the two cases a hand-rolled encoder gets wrong.
-    #[test]
-    fn base64_matches_the_rfc_4648_vectors() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foob"), "Zm9vYg==");
-        assert_eq!(base64(b"fooba"), "Zm9vYmE=");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-    }
-
-    /// High bytes are what a PNG is made of, and a sign error here would only
-    /// show up as an image a client cannot decode.
-    #[test]
-    fn base64_survives_bytes_with_the_top_bit_set() {
-        assert_eq!(base64(&[0xFF, 0xFE, 0xFD]), "//79");
-        assert_eq!(base64(&[0x89, b'P', b'N', b'G']), "iVBORw==");
-    }
 
     /// `tools/list` and `call` reading one table is the point of `TOOLS`.
     #[test]

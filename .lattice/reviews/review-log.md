@@ -1,5 +1,14 @@
 # Review Log
 
+## 2026-08-07 — Phase 7: Polish (§12's last row — gallery, palette, glass/reflection, contact sheet)
+- **Scope**: 44 modified + 6 new files, ~2,360 insertions; domain, application, infrastructure, both drivers, presentation
+- **Atoms**: clean-code, architecture, domain-driven-design, **secure-coding** (`POST /api/contact-sheet`, HTML built from author text), test-quality
+- **Result**: 1 critical, 4 warning, 2 suggestion
+- **Key findings**: `gallery.ts:100` a latching `dispose()` on an object created per *editor* but disposed per *panel* — the template picker worked exactly once per session and then showed blank cards, silently; `pool.ts:509` the browser's contact sheet hard-coded `severity: null` while the CLI computed it per frame, so the same run produced two different pages on the one artifact whose purpose is comparison; `templates.rs:27` `TemplateId` was specified at L4 and shipped as a bare `String`, against every sibling id in the domain; two new test doubles used `as unknown as`, in a session where `RenderSession` grew four times
+- **Strengths**: `LayerEffect::Fade` carries its own extent and is moved by `translated` — the design had argued it would not need to be, and the implementation found that slicing would have moved a bounds-relative ramp. That is Phase 4's `Warp` defect prevented rather than repeated, pinned at both the IR and raster levels
+- **Follow-up**: `POST /api/contact-sheet` writes an arbitrary request body to a file a human opens in a browser. Consistent with `/api/*` already being an unauthenticated write surface, but HTML and PNG bytes are different risk classes and `--host` widens it. Left open by decision, not oversight
+- **Resolution**: critical and 3 warnings fixed same session with 4 regression tests. `cancel()` replaces `dispose()` on a generation counter, so reopening the picker renders a fresh set; `Job` carries its own diagnostics and the pool computes `worst()` like the CLI; `TemplateId` added to `values.rs` and threaded through catalog, wasm and MCP; both doubles rebuilt without casts, which immediately surfaced two wrong member names. 795 Rust + 472 editor tests green, clippy unchanged
+
 ## 2026-08-04 — Phase 6: the MCP server (§9.2, §4.2, §13.4)
 - **Scope**: 6 new files — `marquee-render/src/analyze.rs`, `marquee-cli/src/mcp/{mod,protocol,tools,stdio}.rs`, `serve/mcp.rs` — plus `patch.rs`, `cli.rs`, `main.rs`, `serve/mod.rs`, `lib.rs`; infrastructure, application, two presentation transports, and one domain change
 - **Atoms**: clean-code, architecture, domain-driven-design (`patch.rs`), **secure-coding** (`/mcp` is a second unauthenticated write surface), test-quality

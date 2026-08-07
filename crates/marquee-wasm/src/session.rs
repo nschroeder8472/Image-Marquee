@@ -13,16 +13,17 @@ use std::sync::Arc;
 
 use marquee_render::layout::{self, LaidOutSheet};
 use marquee_render::ports::{FontProvider, FontRequest, font_request};
-use marquee_render::{AssetCache, FontSet, encode, raster};
+use marquee_render::{AssetCache, FontSet, analyze, contact, encode, raster};
 use marquee_scene::{
     AssetRef, ComplianceProfile, DeviceCatalog, DeviceId, Diagnostic, JsonPointer, LocaleId,
-    Outcome, Resolver, Scene, StringKey, StringTable, check_compliance, parse_scene,
+    Outcome, Resolver, Scene, SizePx, StringKey, StringTable, TemplateCatalog, TemplateId,
+    check_compliance, palette, parse_scene,
 };
 use tiny_skia::Pixmap;
 
 use crate::protocol::{
-    ExpandResponse, ExportRequest, ExportResponse, HostError, PreviewRequest, PreviewResponse,
-    ValidateResponse,
+    AppliedResponse, ExpandResponse, ExportRequest, ExportResponse, HostError, PaletteResponse,
+    PreviewRequest, PreviewResponse, TemplateInfo, ValidateResponse,
 };
 use crate::registry::{RegistryAssets, RegistryFonts, cached};
 
@@ -209,6 +210,9 @@ impl MarqueeCore {
             frame: request.frame,
             slug: String::new(),
             png: Vec::new(),
+            thumbnail: None,
+            declared: SizePx { w: 0, h: 0 },
+            actual: SizePx { w: 0, h: 0 },
             diagnostics,
         };
 
@@ -235,6 +239,15 @@ impl MarqueeCore {
             seq: request.seq,
             frame: request.frame,
             slug: captions.get(request.frame).cloned().unwrap_or_default(),
+            // While the pixmap is still in hand: it lives only inside this call,
+            // and a second round trip to get a thumbnail would re-render the
+            // frame to produce a smaller copy of what was just thrown away.
+            thumbnail: request
+                .contact_sheet
+                .then(|| contact::thumbnail(&pixmap, &profile))
+                .flatten(),
+            declared: sheet.draw_list.sheet.frame,
+            actual: SizePx { w: pixmap.width(), h: pixmap.height() },
             png: encoded.output.unwrap_or_default(),
             diagnostics,
         })
@@ -258,6 +271,98 @@ impl MarqueeCore {
         }
 
         ValidateResponse { diagnostics }
+    }
+
+    /// The starting points the gallery lists (§12, Phase 7).
+    ///
+    /// The catalog is compiled in, exactly as the device one is, so this needs
+    /// no upload and no round trip to the server.
+    pub fn templates(&self) -> Vec<TemplateInfo> {
+        TemplateCatalog::bundled()
+            .all()
+            .map(|template| TemplateInfo {
+                id: template.id.to_string(),
+                name: template.name.clone(),
+                description: template.description.clone(),
+                license: template.license.clone(),
+                frames: template.frames(),
+            })
+            .collect()
+    }
+
+    /// One template wired to this project's screenshots, ready to commit.
+    ///
+    /// `current_scene_json` is what §8.5 requires: *"locked properties survive
+    /// template swaps"*. Absent for a project with no document yet.
+    pub fn apply_template(
+        &self,
+        id: &str,
+        screenshots: &[AssetRef],
+        current_scene_json: Option<&str>,
+    ) -> Result<AppliedResponse, HostError> {
+        let catalog = TemplateCatalog::bundled();
+        // Parsed rather than passed through: an id is a value object here, so
+        // "not a usable id" and "no such template" are one refusal from the
+        // host's point of view and both are the host asking wrongly.
+        let template = TemplateId::new(id)
+            .ok()
+            .and_then(|id| catalog.get(&id))
+            .ok_or_else(|| HostError::malformed(format!("no template called '{id}'")))?;
+
+        // A document that will not parse is the host asking wrongly — it holds
+        // the buffer this came from and has already validated it.
+        let current = match current_scene_json {
+            Some(json) => Some(
+                parse_scene(json.as_bytes())
+                    .output
+                    .ok_or_else(|| HostError::malformed("the current scene cannot be parsed"))?
+                    .0,
+            ),
+            None => None,
+        };
+
+        let applied = template.apply(screenshots, current.as_ref());
+        let Some(applied) = applied.output else {
+            return Err(HostError::malformed(format!("template '{id}' cannot be applied")));
+        };
+
+        Ok(AppliedResponse {
+            scene_json: serde_json::to_string(&applied.scene)
+                .map_err(|error| HostError::malformed(error.to_string()))?,
+            locks_kept: applied.locks_kept,
+            locks_dropped: applied.locks_dropped,
+        })
+    }
+
+    /// A palette proposed from a screenshot the host has already uploaded.
+    ///
+    /// Reads the bitmap the preview path already decoded and cached; an asset
+    /// that was never uploaded is reported rather than fetched, because this
+    /// crate has no way to fetch one and §2's no-network rule says it should
+    /// not grow one.
+    pub fn suggest_palette(&mut self, asset: &AssetRef) -> Result<PaletteResponse, HostError> {
+        let meta = self
+            .assets
+            .meta(asset)
+            .output
+            .ok_or_else(|| HostError::malformed(format!("'{asset}' has not been uploaded")))?;
+        let bitmap = self
+            .assets
+            .pixels(meta.id)
+            .output
+            .ok_or_else(|| HostError::malformed(format!("'{asset}' could not be decoded")))?;
+
+        let sample = marquee_scene::ColorSample::from(&analyze::analyze(&bitmap));
+        Ok(PaletteResponse { suggestion: palette::suggest(&sample) })
+    }
+
+    /// The review page, from rows the host collected across its export run.
+    ///
+    /// Assembled here rather than in TypeScript for the reason §4.1 gives: a
+    /// second implementation of the page is a second thing that can disagree
+    /// with what the CLI writes, and this artifact exists to be compared.
+    pub fn contact_sheet(&self, entries: &[contact::Entry]) -> String {
+        contact::page(entries)
     }
 
     /// The schema `/api/schema` serves, for parity in the browser.
@@ -562,6 +667,164 @@ mod tests {
     }
 
     #[test]
+    fn the_bundled_templates_are_listed_without_an_upload() {
+        let core = MarqueeCore::new();
+
+        let listed = core.templates();
+
+        assert!(!listed.is_empty(), "the gallery has to have something to show");
+        // Walks the list rather than checking one: §13.5 is about every
+        // template a user can pick, and a new one added without a licence is
+        // exactly the entry a spot check misses.
+        for template in &listed {
+            assert_eq!(template.license, "CC0-1.0", "'{}' is not CC0", template.id);
+            assert!(template.frames > 0, "'{}' has no cycle to repeat", template.id);
+        }
+    }
+
+    #[test]
+    fn applying_a_template_wires_the_projects_own_screenshots() {
+        let core = loaded();
+        let shots = [
+            AssetRef::new("shots/en-US/01.png").expect("a path"),
+            AssetRef::new("shots/en-US/02.png").expect("a path"),
+        ];
+
+        let applied = core.apply_template("aurora", &shots, None).expect("applies");
+
+        let scene: serde_json::Value =
+            serde_json::from_str(&applied.scene_json).expect("valid JSON");
+        assert_eq!(scene["frames"].as_array().expect("frames").len(), 2);
+        assert_eq!(scene["frames"][1]["device"]["source"], "shots/en-US/02.png");
+    }
+
+    #[test]
+    fn applying_a_template_reports_the_locks_it_could_not_carry() {
+        let core = loaded();
+        let current = r##"{
+            "version": 1,
+            "meta": { "locks": ["/frames/4/caption/text"] },
+            "output": { "devices": ["iphone-6.9"] },
+            "frames": [
+                { "caption": { "text": "0" }, "device": { "source": "shots/en-US/01.png" } },
+                { "caption": { "text": "1" }, "device": { "source": "shots/en-US/01.png" } },
+                { "caption": { "text": "2" }, "device": { "source": "shots/en-US/01.png" } },
+                { "caption": { "text": "3" }, "device": { "source": "shots/en-US/01.png" } },
+                { "caption": { "text": "4" }, "device": { "source": "shots/en-US/01.png" } }
+            ]
+        }"##;
+        let shots = [AssetRef::new("shots/en-US/01.png").expect("a path")];
+
+        let applied = core.apply_template("aurora", &shots, Some(current)).expect("applies");
+
+        assert_eq!(applied.locks_dropped.len(), 1, "the host must be able to say what was lost");
+    }
+
+    #[test]
+    fn applying_a_template_nobody_ships_is_the_host_calling_wrongly() {
+        let core = MarqueeCore::new();
+
+        let refused = core.apply_template("no-such-template", &[], None);
+
+        assert!(refused.is_err(), "a picker can only offer what `templates` listed");
+    }
+
+    #[test]
+    fn a_palette_is_proposed_from_an_uploaded_screenshot() {
+        let mut core = loaded();
+        let asset = AssetRef::new("shots/en-US/01.png").expect("a path");
+
+        let proposed = core.suggest_palette(&asset).expect("the screenshot is uploaded");
+
+        let suggestion = proposed.suggestion;
+        assert!(
+            marquee_scene::contrast_ratio(suggestion.text.color, suggestion.bg.color)
+                >= marquee_scene::MIN_CONTRAST,
+            "a proposed caption colour must be readable on the proposed background"
+        );
+    }
+
+    #[test]
+    fn a_palette_from_a_screenshot_nobody_uploaded_is_reported_not_fetched() {
+        let mut core = MarqueeCore::new();
+        let asset = AssetRef::new("shots/en-US/missing.png").expect("a path");
+
+        let refused = core.suggest_palette(&asset);
+
+        // §2: this crate never reaches the network, so the honest answer is to
+        // say the bytes are not here rather than to go looking for them.
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn an_export_carries_a_thumbnail_only_when_one_was_asked_for() {
+        let mut core = loaded();
+        let request = |contact_sheet| ExportRequest {
+            scene_json: TWO_FRAMES.to_owned(),
+            device: device(),
+            locale: locale(),
+            frame: 0,
+            seq: 3,
+            contact_sheet,
+        };
+
+        let without = core.export(&request(false)).expect("exports");
+        let with = core.export(&request(true)).expect("exports");
+
+        assert!(without.thumbnail.is_none(), "an export that was not asked must not pay for one");
+        assert!(with.thumbnail.is_some_and(|bytes| !bytes.is_empty()));
+    }
+
+    #[test]
+    fn an_export_reports_the_size_the_store_wanted_beside_the_one_it_produced() {
+        let mut core = loaded();
+
+        let exported = core
+            .export(&ExportRequest {
+                scene_json: TWO_FRAMES.to_owned(),
+                device: device(),
+                locale: locale(),
+                frame: 0,
+                seq: 3,
+                contact_sheet: true,
+            })
+            .expect("exports");
+
+        // An export is 1×, so these agree — and the host needs both to say so
+        // on the page without a second catalog lookup.
+        assert_eq!(exported.declared, exported.actual);
+    }
+
+    #[test]
+    fn the_review_page_is_assembled_from_rows_the_host_collected() {
+        let mut core = loaded();
+        let exported = core
+            .export(&ExportRequest {
+                scene_json: TWO_FRAMES.to_owned(),
+                device: device(),
+                locale: locale(),
+                frame: 0,
+                seq: 3,
+                contact_sheet: true,
+            })
+            .expect("exports");
+
+        let page = core.contact_sheet(&[contact::Entry {
+            locale: locale(),
+            device: device(),
+            index: exported.frame,
+            caption: Some(exported.slug.clone()),
+            declared: exported.declared,
+            actual: exported.actual,
+            severity: None,
+            thumbnail: exported.thumbnail.expect("asked for"),
+        }]);
+
+        assert!(page.contains("data:image/png;base64,"));
+        assert!(page.contains("1 frame across 1 set"));
+    }
+
+    #[test]
     fn a_preview_paints_the_frames_the_host_asked_for() {
         let mut core = loaded();
 
@@ -708,6 +971,7 @@ mod tests {
                 locale: locale(),
                 frame: 0,
                 seq: 3,
+                contact_sheet: false,
             })
             .expect("exports");
 
@@ -730,6 +994,7 @@ mod tests {
                 locale: locale(),
                 frame: 1,
                 seq: 3,
+                contact_sheet: false,
             })
             .expect("exports");
 
@@ -748,6 +1013,7 @@ mod tests {
                 locale: LocaleId::new("de-DE").expect("a valid tag"),
                 frame: 0,
                 seq: 1,
+                contact_sheet: false,
             })
             .expect("exports");
 
@@ -765,6 +1031,7 @@ mod tests {
                 locale: locale(),
                 frame: 9,
                 seq: 3,
+                contact_sheet: false,
             })
             .expect_err("is refused");
 

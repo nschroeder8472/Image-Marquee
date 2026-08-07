@@ -24,10 +24,19 @@ import type {
   ExportResponse,
   FromWorker,
   HostErrorShape,
+  PaletteSuggestion,
   PreviewResponse,
+  TemplateInfo,
   ToWorker,
   ValidateResponse,
 } from '../lib/render/protocol';
+
+/** What `MarqueeSession.apply_template` hands back. */
+interface AppliedTemplate {
+  scene_json: string;
+  locks_kept: string[];
+  locks_dropped: string[];
+}
 
 const worker = self as unknown as DedicatedWorkerGlobalScope;
 
@@ -111,9 +120,56 @@ function apply(session: MarqueeSession, message: ToWorker): void {
       // worker has no further use for them.
       const png = toBuffer(response.png);
       post(
-        { t: 'exportPng', seq: response.seq, frame: response.frame, slug: response.slug, png },
+        {
+          t: 'exportPng',
+          seq: response.seq,
+          frame: response.frame,
+          slug: response.slug,
+          png,
+          // Copied rather than transferred: a thumbnail is ~20 KB and it is
+          // held until the run ends, so detaching the buffer here would take
+          // it away from the very message that keeps it.
+          thumbnail: response.thumbnail ? Array.from(response.thumbnail) : undefined,
+          declared: response.declared,
+          actual: response.actual,
+        },
         [png],
       );
+      return;
+    }
+
+    case 'contactSheet': {
+      const html = session.contact_sheet(message.entries);
+      post({ t: 'contactSheetBuilt', seq: message.seq, html });
+      return;
+    }
+
+    case 'templates': {
+      post({ t: 'templatesListed', seq: message.seq, items: session.templates() as TemplateInfo[] });
+      return;
+    }
+
+    case 'applyTemplate': {
+      const applied = session.apply_template(
+        message.id,
+        message.screenshots,
+        message.current_scene_json,
+      ) as AppliedTemplate;
+      post({
+        t: 'templateApplied',
+        seq: message.seq,
+        scene_json: applied.scene_json,
+        locks_kept: applied.locks_kept,
+        locks_dropped: applied.locks_dropped,
+      });
+      return;
+    }
+
+    case 'suggestPalette': {
+      const proposed = session.suggest_palette(message.asset) as {
+        suggestion: PaletteSuggestion;
+      };
+      post({ t: 'paletteSuggested', seq: message.seq, suggestion: proposed.suggestion });
       return;
     }
 
@@ -169,6 +225,10 @@ function seqOf(message: ToWorker): number {
       return message.req.seq;
     case 'expandAt':
     case 'validate':
+    case 'contactSheet':
+    case 'templates':
+    case 'applyTemplate':
+    case 'suggestPalette':
       return message.seq;
     default:
       return 0;
