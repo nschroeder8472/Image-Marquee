@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use marquee_scene::{
     AssetRef, ConcreteValue, CoordSpace, Diagnostic, DiagnosticCode, FrameSpec, JsonPointer,
-    Outcome, Rect, ResolvedScene, Rgba, TextBlock,
+    Outcome, Quad, Rect, ResolvedScene, Rgba, TextBlock,
 };
 
 use crate::assets::{AssetCache, AssetMeta};
@@ -44,6 +44,20 @@ pub struct LaidOutSheet {
     /// addressing it. The editor's main thread has no bitmap and no layout, so
     /// hit-testing, handles and cross-frame snapping all read this (§8.6).
     pub bounds: BTreeMap<JsonPointer, Rect>,
+    /// The true corners of the elements that are *turned*, keyed as `bounds` is.
+    ///
+    /// Sparse on purpose: an entry exists only where the element is rotated or
+    /// posed, so an upright document publishes nothing and a repaint carries no
+    /// extra bytes. Since Phase 4 the rectangle above has described something
+    /// that is no longer a rectangle, and the host can neither lay the sheet out
+    /// nor read pixels to find out — so the shape has to travel.
+    ///
+    /// Two invariants hold, and `outlines_stay_inside_the_bounds_they_belong_to`
+    /// is what holds them: every key here also exists in `bounds`, and each
+    /// quad's own box lies inside the rect published there. Equality does not
+    /// hold — a posed device's rect unions its visible side faces, while its
+    /// quad is the front face alone.
+    pub outlines: BTreeMap<JsonPointer, Quad>,
 }
 
 /// Lays out one resolved scene: one locale, one device, every frame.
@@ -79,6 +93,7 @@ pub fn sheet<S: AssetSource>(
         draw_list: DrawList { sheet: geometry, ops },
         computed: pass.computed,
         bounds: pass.bounds,
+        outlines: pass.outlines,
     };
     Outcome::with(laid_out, pass.diagnostics)
 }
@@ -191,9 +206,9 @@ fn with_glass<S: AssetSource>(
     slot: Rect,
     at: &JsonPointer,
 ) {
-    let block_ops = text::emit(pass, block, slot, at);
+    let (block_ops, glass) = text::emit(pass, block, slot, at);
 
-    if let Some((panel, spec)) = text::glass_panel(pass, block, at) {
+    if let Some((panel, spec)) = glass {
         let mut beneath = earlier.to_vec();
         beneath.extend_from_slice(ops);
         let frosted = background::glass(&beneath, panel, &spec);
@@ -214,6 +229,7 @@ pub(crate) struct Pass<'a, S: AssetSource> {
     pub diagnostics: Vec<Diagnostic>,
     pub computed: BTreeMap<JsonPointer, ConcreteValue>,
     pub bounds: BTreeMap<JsonPointer, Rect>,
+    pub outlines: BTreeMap<JsonPointer, Quad>,
 }
 
 impl<'a, S: AssetSource> Pass<'a, S> {
@@ -225,6 +241,7 @@ impl<'a, S: AssetSource> Pass<'a, S> {
             diagnostics: Vec::new(),
             computed: BTreeMap::new(),
             bounds: BTreeMap::new(),
+            outlines: BTreeMap::new(),
         }
     }
 
@@ -369,6 +386,55 @@ pub(crate) mod tests {
             { "caption": { "text": "One", "size": 48, "box": { "fill": "#FFFFFF", "fillOpacity": 0.1, "glass": "frosted" } } }
         ]
     }"##;
+
+    /// Everything turned at once: a posed device, a rolled one, and a caption
+    /// with a rotated box — so the invariant is asserted against every producer
+    /// rather than against whichever one a narrower fixture happened to use.
+    const TURNED: &str = r##"{
+        "version": 1,
+        "sheet": { "background": { "type": "solid", "color": "#101820" } },
+        "frames": [
+            {
+                "caption": { "text": "One", "size": 48, "rotation": 20, "box": { "fill": "#FFFFFF" } },
+                "device": { "pose": { "rotateY": -25, "rotateX": 8, "rotateZ": 0, "focal": 2000 } }
+            },
+            {
+                "caption": { "text": "Two", "size": 48 },
+                "device": { "pose": { "rotateY": 0, "rotateX": 0, "rotateZ": 12, "focal": 2000 } }
+            }
+        ]
+    }"##;
+
+    /// The rule holding the two parallel maps together, since nothing in the
+    /// types can. Equality is deliberately *not* asserted: a posed device's rect
+    /// unions its visible side faces, while its quad is the front face alone.
+    #[test]
+    fn outlines_stay_inside_the_bounds_they_belong_to() {
+        let laid_out = laid_out(TURNED);
+
+        assert!(!laid_out.outlines.is_empty(), "the fixture turns things, or it proves nothing");
+        for (path, corners) in &laid_out.outlines {
+            let rect = laid_out.bounds.get(path).unwrap_or_else(|| {
+                panic!("{path} has corners but no bounds — every consumer falls back to the rect")
+            });
+            let box_of = corners.bounds();
+            assert!(
+                box_of.x >= rect.x - 0.01
+                    && box_of.y >= rect.y - 0.01
+                    && box_of.right() <= rect.right() + 0.01
+                    && box_of.bottom() <= rect.bottom() + 0.01,
+                "{path}: corners spanning {box_of:?} escape the published {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_upright_sheet_publishes_no_outlines_at_all() {
+        assert!(
+            laid_out(TWO_FRAMES).outlines.is_empty(),
+            "sparse: a document with nothing turned adds nothing to every repaint"
+        );
+    }
 
     #[test]
     fn a_glass_caption_frosts_the_background_beneath_it() {

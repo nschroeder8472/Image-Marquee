@@ -14,24 +14,26 @@
 
 use std::io::{self, Write};
 
-use marquee_scene::{ConcreteValue, DeviceSpec, Diagnostic, Provenance, Rect, Scene};
+use marquee_scene::{ConcreteValue, DeviceSpec, Diagnostic, Provenance, Quad, Rect, Scene};
 use schemars::JsonSchema;
 
 /// The bundle's root. A wrapper with no meaning of its own — it exists so one
 /// `$defs` block covers every type that crosses to TypeScript, and the
 /// interface it produces is an artifact nothing imports.
 ///
-/// The five beyond `Scene` are what the boundaries carry: diagnostics on every
-/// call, element bounds and computed values on a preview, the provenance an
-/// expansion reports, and the device catalog `/api/project` publishes. None is
-/// reachable from `Scene` itself, and all of them are schema types — so they
-/// are generated rather than hand-written, like everything else that crosses.
+/// The six beyond `Scene` are what the boundaries carry: diagnostics on every
+/// call, element bounds, the true corners of the turned ones and computed values
+/// on a preview, the provenance an expansion reports, and the device catalog
+/// `/api/project` publishes. None is reachable from `Scene` itself, and all of
+/// them are schema types — so they are generated rather than hand-written, like
+/// everything else that crosses.
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct GeneratedTypes {
     scene: Scene,
     diagnostic: Diagnostic,
     bounds: Rect,
+    outline: Quad,
     computed: ConcreteValue,
     provenance: Provenance,
     device: DeviceSpec,

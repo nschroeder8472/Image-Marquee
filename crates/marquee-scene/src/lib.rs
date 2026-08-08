@@ -44,6 +44,6 @@ pub use scene::{
 pub use values::{
     AssetRef, ColorRef, Degrees, DeviceId, Dimension, FamilyName, FontRef, FontSpec, Inset,
     JsonPointer, LocaleId, NamedRegion, ParseError, Point, Pose, PoseAngles, PosePreset, Position,
-    PositionPair, Rect, Rgb, Rgba, SchemaVersion, ScenePath, Seed, SizePx, StringKey, TemplateId,
-    TokenName,
+    PositionPair, Quad, Rect, Rgb, Rgba, SchemaVersion, ScenePath, Seed, SizePx, StringKey,
+    TemplateId, TokenName,
 };

@@ -1,5 +1,14 @@
 # Review Log
 
+## 2026-08-07 — posed-device handles (true-corner outlines)
+- **Scope**: 25 files across all four layers — domain (`marquee-scene`), application (`marquee-render/layout`), driver (`marquee-wasm`), presentation (`editor/`), tests included
+- **Atoms**: clean-code, architecture, domain-driven-design, test-quality (not secure-coding: the delta adds a serialized *output* field and parses no new input, so it crosses no new trust boundary)
+- **Result**: 1 critical, 0 warning, 3 suggestion
+- **Key findings**: `canvas/geometry.ts:64` a collapsed quad is on every side of every point at once, so `containsPoint` answered "inside" for the whole sheet — and with zero area, smallest-area-wins put an invisible element ahead of every real one, capturing every click in the app. Reachable and confirmed against the pipeline: `"scale": 0` with any rotation publishes four identical corners, posed *and* rolled, with **no diagnostic**. A regression from this delta — the rect test it replaced matched a single point, not the plane
+- **Strengths**: the two parallel maps are held together by an invariant that is a test over any laid-out sheet, not a comment — and it asserts containment rather than equality, with the reason why equality is false written beside it
+- **Resolution**: critical fixed same session — `containsPoint` returns `negative || positive`, so a shape that produced no side contains nothing while a point on a real edge stays inside. Four regression tests (collapsed quad, flattened-to-a-line quad, and hit-testing proving neither steals a click nor blocks its neighbours). Suite 499 → 503 green, `svelte-check` clean. Suggestions carried, not fixed: `centroid` is the vertex average rather than the area centroid of a perspective trapezoid; `Overlay.svelte` lost the `!frameRect` guard on a path that looks unreachable; a fourth hand-built `RenderSession` double now exists across the test suite
+- **Open**: edge-accurate hit-testing is unconfirmed in the running editor — see `.lattice/context/posed-handles.md` Open Question 2 for what has been ruled out with evidence
+
 ## 2026-08-07 — Phase 7: Polish (§12's last row — gallery, palette, glass/reflection, contact sheet)
 - **Scope**: 44 modified + 6 new files, ~2,360 insertions; domain, application, infrastructure, both drivers, presentation
 - **Atoms**: clean-code, architecture, domain-driven-design, **secure-coding** (`POST /api/contact-sheet`, HTML built from author text), test-quality

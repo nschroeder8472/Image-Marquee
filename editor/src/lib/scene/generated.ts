@@ -117,6 +117,22 @@ export type JsonPointer = string;
  */
 export type Severity = 'error' | 'warning';
 /**
+ * Four corners, clockwise from the shape's own top-left. What a rotated device
+ * or a turned caption becomes once its transform has been applied.
+ *
+ * Here rather than in the renderer's IR for the same reason `Rect` and `Point`
+ * are: it crosses to TypeScript, so its schema is generated rather than
+ * hand-written, which needs a home the schema emitter can see.
+ *
+ * The order is the shape's own, never the screen's — corner 0 is the same
+ * physical corner at every angle, which is what lets a handle stay on the
+ * corner it was placed on when a device turns past 90°.
+ *
+ * @minItems 4
+ * @maxItems 4
+ */
+export type Quad = [Point, Point, Point, Point];
+/**
  * Where a concrete value came from. Drives the inspector's modified dot and
  * revert arrow (§8.2).
  *
@@ -340,17 +356,19 @@ export type SchemaVersion = number;
  * `$defs` block covers every type that crosses to TypeScript, and the
  * interface it produces is an artifact nothing imports.
  *
- * The five beyond `Scene` are what the boundaries carry: diagnostics on every
- * call, element bounds and computed values on a preview, the provenance an
- * expansion reports, and the device catalog `/api/project` publishes. None is
- * reachable from `Scene` itself, and all of them are schema types — so they
- * are generated rather than hand-written, like everything else that crosses.
+ * The six beyond `Scene` are what the boundaries carry: diagnostics on every
+ * call, element bounds, the true corners of the turned ones and computed values
+ * on a preview, the provenance an expansion reports, and the device catalog
+ * `/api/project` publishes. None is reachable from `Scene` itself, and all of
+ * them are schema types — so they are generated rather than hand-written, like
+ * everything else that crosses.
  */
 export interface GeneratedTypes {
   bounds: Rect;
   computed: ConcreteValue;
   device: DeviceSpec;
   diagnostic: Diagnostic;
+  outline: Quad;
   provenance: Provenance;
   scene: Scene;
 }

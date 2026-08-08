@@ -26,7 +26,7 @@
  * export should say it is busy rather than let the preview look wedged.
  */
 
-import type { ConcreteValue, Diagnostic, Provenance, Rect } from '../scene/generated';
+import type { ConcreteValue, Diagnostic, Provenance, Quad, Rect } from '../scene/generated';
 import type { Unsubscribe } from '../scene/store';
 import type { AssetEntry, FontFaceEntry, ProjectBridge } from '../bridge';
 import type {
@@ -105,6 +105,14 @@ export interface Expanded {
 export interface PreviewMeta {
   /** Sheet space, so peer snapping reaches across frames (§8.4). */
   bounds: Readonly<Record<string, Rect>>;
+  /**
+   * The true corners of whatever is turned, keyed as `bounds` is.
+   *
+   * Sparse: an entry only where an element is posed, rolled or rotated, so an
+   * upright document carries nothing extra on every repaint. Everything else
+   * reads its rect, which is the box around the same shape.
+   */
+  outlines: Readonly<Record<string, Quad>>;
   /** Chiefly `autoFit` sizes. Feeds §8.2's expansion without a round trip. */
   computed: Readonly<Record<string, ConcreteValue>>;
 }
@@ -611,7 +619,11 @@ class WorkerRenderSession implements RenderSession {
         // Announced for every response, superseded or not. The worker answers
         // in the order it was asked, so the last one to arrive is the newest —
         // and a superseded response still describes a layout that existed.
-        this.#publish({ bounds: message.bounds, computed: message.computed });
+        this.#publish({
+          bounds: message.bounds,
+          outlines: message.outlines,
+          computed: message.computed,
+        });
         this.#settle(message.seq);
         return;
 

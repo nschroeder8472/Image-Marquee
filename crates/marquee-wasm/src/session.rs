@@ -198,6 +198,7 @@ impl MarqueeCore {
                 painted,
                 diagnostics,
                 bounds: keyed(sheet.bounds),
+                outlines: keyed(sheet.outlines),
                 computed: keyed(sheet.computed),
             },
         })
@@ -550,6 +551,7 @@ impl Preview {
                 painted: Vec::new(),
                 diagnostics,
                 bounds: BTreeMap::new(),
+                outlines: BTreeMap::new(),
                 computed: BTreeMap::new(),
             },
         }
@@ -614,6 +616,15 @@ mod tests {
               "device": { "source": "shots/en-US/01.png", "pose": "iso-left" } },
             { "caption": { "text": "Two" }, "device": { "source": "shots/en-US/02.png" } }
         ]
+    }"##;
+
+    /// Nothing posed, nothing rolled, nothing rotated — the common document,
+    /// which must publish no corners at all.
+    const UPRIGHT: &str = r##"{
+        "version": 1,
+        "output": { "devices": ["iphone-6.9"] },
+        "theme": { "fallbacks": ["Noto Sans"] },
+        "frames": [ { "caption": { "text": "One" }, "device": { "source": "shots/en-US/01.png" } } ]
     }"##;
 
     const LOCALIZED: &str = r#"{
@@ -913,6 +924,39 @@ mod tests {
             "the host navigates by JSON Pointer: {:?}",
             preview.response.bounds.keys().collect::<Vec<_>>()
         );
+    }
+
+    /// `TWO_FRAMES` poses its first device and leaves the second square-on, so
+    /// this asserts both halves of the sparseness rule from one render.
+    #[test]
+    fn a_preview_carries_the_corners_of_whatever_is_turned() {
+        let mut core = loaded();
+
+        let preview = core.preview(&preview_of(TWO_FRAMES, vec![0])).expect("renders");
+
+        let outlines = &preview.response.outlines;
+        assert!(outlines.contains_key("/frames/0/device"), "the posed device is selectable");
+        assert!(
+            !outlines.contains_key("/frames/1/device"),
+            "a square-on device has nothing a rectangle cannot say: {outlines:?}"
+        );
+        assert!(
+            outlines.keys().all(|path| preview.response.bounds.contains_key(path)),
+            "every consumer falls back to the rect, so a quad without one is unreachable"
+        );
+    }
+
+    /// An absent field and "nothing here is turned" must not be the same value
+    /// on the wire, or a stale worker reads as a flat document.
+    #[test]
+    fn a_preview_with_nothing_turned_still_carries_the_field() {
+        let mut core = loaded();
+
+        let preview = core.preview(&preview_of(UPRIGHT, vec![0])).expect("renders");
+
+        assert!(preview.response.outlines.is_empty(), "the fixture turns nothing");
+        let wire = serde_json::to_value(&preview.response).expect("the response serializes");
+        assert_eq!(wire["outlines"], serde_json::json!({}), "empty, but said out loud");
     }
 
     #[test]

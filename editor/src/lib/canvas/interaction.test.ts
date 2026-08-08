@@ -60,7 +60,8 @@ function build(scene?: Partial<Scene>) {
     store,
     edit,
     canvas,
-    painted: (computed: PreviewMeta['computed']) => notify({ bounds: BOUNDS, computed }),
+    painted: (computed: PreviewMeta['computed']) =>
+      notify({ bounds: BOUNDS, outlines: {}, computed }),
   };
 }
 
@@ -192,6 +193,45 @@ describe('scaling and rotating', () => {
     canvas.endDrag();
 
     expect(store.readAt('/frames/0/device/scale')).toBe(1);
+  });
+
+  /**
+   * A turned device's bounding box has a different centre from the device, so
+   * a gesture measured from the box would scale and spin about a point that is
+   * not the thing being dragged. The published corners are what the centre now
+   * comes from.
+   */
+  it('scales a turned device about the middle of its shape, not of its box', () => {
+    const { store, canvas } = build();
+    // Same box as BOUNDS gives (centre 200, 400), corners pushed so the shape's
+    // own middle sits at (200, 500) instead.
+    canvas.setOutlines({
+      '/frames/0/device': [
+        { x: 100, y: 300 },
+        { x: 300, y: 300 },
+        { x: 300, y: 700 },
+        { x: 100, y: 700 },
+      ],
+    });
+
+    canvas.beginHandleDrag('scale-corner', '/frames/0/device', { x: 300, y: 500 });
+    canvas.dragTo({ x: 400, y: 500 });
+    canvas.endDrag();
+
+    // 200px from the shape's centre, up from 100px: exactly double. Measured
+    // from the box's centre the same drag is a different ratio.
+    expect(store.readAt('/frames/0/device/scale')).toBe(2);
+  });
+
+  it('falls back to the box for an element that published no corners', () => {
+    const { store, canvas } = build();
+
+    canvas.setOutlines({});
+    canvas.beginHandleDrag('scale-corner', '/frames/0/device', { x: 300, y: 400 });
+    canvas.dragTo({ x: 400, y: 400 });
+    canvas.endDrag();
+
+    expect(store.readAt('/frames/0/device/scale')).toBe(2);
   });
 
   it('turns a text block by the angle the pointer swept', () => {

@@ -11,7 +11,7 @@
  * canvas the worker owns.
  */
 
-import type { ConcreteValue, Diagnostic, Provenance, Rect } from '../scene/generated';
+import type { ConcreteValue, Diagnostic, Provenance, Quad, Rect } from '../scene/generated';
 
 export interface PreviewRequest {
   scene_json: string;
@@ -121,6 +121,7 @@ export type FromWorker =
       seq: number;
       painted: number[];
       bounds: Record<string, Rect>;
+      outlines: Record<string, Quad>;
       computed: Record<string, ConcreteValue>;
     }
   | {
@@ -162,6 +163,7 @@ export interface PreviewResponse {
   painted: number[];
   diagnostics: Diagnostic[];
   bounds: Record<string, Rect>;
+  outlines: Record<string, Quad>;
   computed: Record<string, ConcreteValue>;
 }
 

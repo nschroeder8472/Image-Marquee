@@ -41,22 +41,27 @@ const AUTO_STEPS: usize = 14;
 /// missing string rather than a missing colour.
 const DEFAULT_COLOUR: Rgba = Rgba::OPAQUE_BLACK;
 
+/// Lays a caption out, and hands back the panel a glass box wants frosted.
+///
+/// The panel travels with the ops because the rectangle behind it is known here
+/// and nowhere else — but what goes *under* it is everything the frame has drawn
+/// so far, which only the caller can see. Hence two halves rather than one.
 pub(crate) fn emit<S: AssetSource>(
     pass: &mut Pass<'_, S>,
     block: &TextBlock,
     slot: Rect,
     at: &JsonPointer,
-) -> Vec<DrawOp> {
+) -> (Vec<DrawOp>, Option<(PathData, GlassSpec)>) {
     let fonts = pass.fonts;
     let Some(text) = block.text.as_deref().map(str::trim).filter(|text| !text.is_empty()) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let Some(spec) = requested_font(fonts, block) else {
         pass.report(
             Diagnostic::error(at.clone(), DiagnosticCode::GlyphCoverage { codepoints: Vec::new() }, "no fonts are loaded, so no text can be laid out")
                 .with_hint("the driver must supply at least one face"),
         );
-        return Vec::new();
+        return (Vec::new(), None);
     };
 
     // Line height and baseline come from the *declared* face, not from whichever
@@ -67,7 +72,7 @@ pub(crate) fn emit<S: AssetSource>(
     let area = slot.deflated(padding);
     let Fitted { size, lines } = fit(pass, block, text, &spec, primary, area, at);
     if lines.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     let metrics = fonts.metrics(primary, size);
@@ -92,10 +97,11 @@ pub(crate) fn emit<S: AssetSource>(
 
     let runs = glyph_ops(&lines, area, top, line_height, metrics.ascent, align, size);
     let painted = paint_glyphs(pass, block, runs, bounds, at);
-    let boxed = box_ops(pass, block, bounds, padding, slot, at);
+    let turn = turn(block, bounds);
+    let (boxed, panel) = box_ops(pass, block, bounds, padding, slot, at, turn);
 
-    pass.bounds.insert(at.clone(), bounds);
-    decorate(block, boxed, painted, bounds)
+    publish(pass, at, bounds, turn);
+    (decorate(block, boxed, painted, turn), panel)
 }
 
 // ------------------------------------------------------------------ sizing --
@@ -556,6 +562,11 @@ fn stroke_of(stroke: &Stroke) -> GlyphStroke {
 }
 
 /// The box behind the words (§8.3): shadow, border, fill.
+///
+/// Returns the panel a glass box frosts alongside its ops, rather than leaving
+/// the caller to read the rectangle back out of `pass.bounds`. The published
+/// rect is hit-test geometry and follows the block's rotation; the panel is a
+/// drawing input and does not. One field cannot be both.
 fn box_ops<S: AssetSource>(
     pass: &mut Pass<'_, S>,
     block: &TextBlock,
@@ -563,9 +574,10 @@ fn box_ops<S: AssetSource>(
     padding: Inset,
     slot: Rect,
     at: &JsonPointer,
-) -> Vec<DrawOp> {
+    turn: Option<Affine>,
+) -> (Vec<DrawOp>, Option<(PathData, GlassSpec)>) {
     let Some(spec) = block.r#box.as_ref() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
 
     let rect = box_rect(spec, text_bounds, padding, slot);
@@ -589,30 +601,43 @@ fn box_ops<S: AssetSource>(
         ops.push(filled(inner, faded(colour(fill), opacity)));
     }
 
-    pass.bounds.insert(at.child("box"), rect);
-    ops
+    publish(pass, &at.child("box"), rect, turn);
+    (ops, background::concrete_glass(spec.glass.as_ref()).map(|glass| (path, glass)))
 }
 
-/// The panel a glass box frosts, once [`emit`] has laid the block out.
+/// Records where an element is, for hit-testing and handles (§8.6).
 ///
-/// Reads the rectangle back out of `pass.bounds` rather than recomputing it:
-/// `box_ops` has just published it, and deriving where the box is a second time
-/// is a second definition to keep in step.
-///
-/// Separate from [`emit`] because the backdrop is not the block's to draw. What
-/// goes under a glass panel is everything the *frame* has emitted so far, which
-/// only the caller can see.
-pub(crate) fn glass_panel<S: AssetSource>(
-    pass: &Pass<'_, S>,
-    block: &TextBlock,
+/// The rectangle is always the box around what is *drawn* — so a turned element
+/// publishes the box around its turned shape, never the one it had before the
+/// transform. The corners go alongside it only when there is a turn, which is
+/// what keeps `outlines` sparse.
+fn publish<S: AssetSource>(
+    pass: &mut Pass<'_, S>,
     at: &JsonPointer,
-) -> Option<(PathData, GlassSpec)> {
-    let spec = block.r#box.as_ref()?;
-    let glass = background::concrete_glass(spec.glass.as_ref())?;
-    let rect = *pass.bounds.get(&at.child("box"))?;
-    let radius = spec.radius.and_then(|radius| radius.to_px(rect.h)).unwrap_or(0.0);
+    rect: Rect,
+    turn: Option<Affine>,
+) {
+    match turn {
+        Some(affine) => {
+            let corners = affine.map_quad(rect);
+            pass.bounds.insert(at.clone(), corners.bounds());
+            pass.outlines.insert(at.clone(), corners);
+        }
+        None => {
+            pass.bounds.insert(at.clone(), rect);
+        }
+    }
+}
 
-    Some((PathData::RoundedRect { rect, radius }, glass))
+/// The block's rotation as a transform, or `None` when it is upright.
+///
+/// One place decides it. `decorate` is handed the transform rather than reading
+/// `block.rotation` a second time, so the shape that is drawn and the shape that
+/// is published cannot disagree about the angle or about the threshold below
+/// which there is no turn at all.
+fn turn(block: &TextBlock, bounds: Rect) -> Option<Affine> {
+    let Degrees(degrees) = block.rotation.filter(|angle| angle.0 != 0.0)?;
+    Some(Affine::rotate_about(degrees, bounds.center()))
 }
 
 fn box_rect(spec: &BoxSpec, text: Rect, padding: Inset, slot: Rect) -> Rect {
@@ -631,7 +656,12 @@ fn box_rect(spec: &BoxSpec, text: Rect, padding: Inset, slot: Rect) -> Rect {
 }
 
 /// Rotation, opacity and the text's own shadow, applied to the finished block.
-fn decorate(block: &TextBlock, boxed: Vec<DrawOp>, glyphs: Vec<DrawOp>, bounds: Rect) -> Vec<DrawOp> {
+fn decorate(
+    block: &TextBlock,
+    boxed: Vec<DrawOp>,
+    glyphs: Vec<DrawOp>,
+    turn: Option<Affine>,
+) -> Vec<DrawOp> {
     let mut ops = boxed;
     if let Some(spec) = shadow::concrete(block.shadow.as_ref()) {
         ops.extend(shadow::cast(&spec, silhouette(&glyphs, shadow::colour(&spec))));
@@ -641,11 +671,8 @@ fn decorate(block: &TextBlock, boxed: Vec<DrawOp>, glyphs: Vec<DrawOp>, bounds: 
     if let Some(opacity) = block.opacity.filter(|opacity| *opacity < 1.0) {
         ops = vec![DrawOp::Layer { ops, effect: LayerEffect::Opacity(opacity) }];
     }
-    if let Some(Degrees(degrees)) = block.rotation.filter(|angle| angle.0 != 0.0) {
-        ops = vec![DrawOp::Layer {
-            ops,
-            effect: LayerEffect::Transform(Affine::rotate_about(degrees, bounds.center())),
-        }];
+    if let Some(affine) = turn {
+        ops = vec![DrawOp::Layer { ops, effect: LayerEffect::Transform(affine) }];
     }
 
     ops
@@ -720,7 +747,7 @@ mod tests {
         let assets = no_assets();
         let mut pass = a_pass(&assets);
 
-        let ops = emit(&mut pass, &block(r#"{"text":"Hello","size":40}"#), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(r#"{"text":"Hello","size":40}"#), SLOT, &root());
 
         assert_eq!(glyph_runs(&ops).len(), 1);
     }
@@ -730,7 +757,7 @@ mod tests {
         let assets = no_assets();
         let mut pass = a_pass(&assets);
 
-        let ops = emit(&mut pass, &block(r#"{"text":"   "}"#), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(r#"{"text":"   "}"#), SLOT, &root());
 
         assert!(ops.is_empty());
     }
@@ -741,7 +768,7 @@ mod tests {
         let mut pass = a_pass(&assets);
         let text = r#"{"text":"Every word you write is captured on device","size":48}"#;
 
-        let ops = emit(&mut pass, &block(text), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(text), SLOT, &root());
 
         let runs = glyph_runs(&ops);
         assert!(runs.len() > 1, "a caption wider than its slot must break");
@@ -767,7 +794,7 @@ mod tests {
         let mut pass = a_pass(&assets);
         let long = r#"{"text":"Every single word you write is captured on device instantly","size":"auto","maxLines":2}"#;
 
-        let ops = emit(&mut pass, &block(long), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(long), SLOT, &root());
 
         assert!(glyph_runs(&ops).len() <= 2, "autoFit exists to keep the line budget");
     }
@@ -792,7 +819,7 @@ mod tests {
         let assets = no_assets();
         let mut pass = a_pass(&assets);
 
-        let ops = emit(&mut pass, &block(r#"{"text":"写真から日記","size":40}"#), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(r#"{"text":"写真から日記","size":40}"#), SLOT, &root());
 
         assert!(!glyph_runs(&ops).is_empty(), "tofu renders; dropping the text does not");
         assert!(
@@ -805,7 +832,7 @@ mod tests {
         let assets = no_assets();
         let mut pass = a_pass(&assets);
 
-        let ops = emit(&mut pass, &block(r#"{"text":"Hi","size":40,"align":"center"}"#), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(r#"{"text":"Hi","size":40,"align":"center"}"#), SLOT, &root());
 
         let run = glyph_runs(&ops)[0];
         let left = run.bounds.x - SLOT.x;
@@ -818,7 +845,7 @@ mod tests {
         let assets = no_assets();
         let mut pass = a_pass(&assets);
 
-        let ops = emit(&mut pass, &block(r#"{"text":"Hi","size":40,"align":"left"}"#), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(r#"{"text":"Hi","size":40,"align":"left"}"#), SLOT, &root());
 
         assert_eq!(glyph_runs(&ops)[0].bounds.x, SLOT.x);
     }
@@ -839,7 +866,7 @@ mod tests {
         let mut pass = a_pass(&assets);
         let text = r##"{"text":"Hi","size":40,"box":{"fill":"#FF0000","radius":12,"padding":{"top":8,"right":8,"bottom":8,"left":8}}}"##;
 
-        let ops = emit(&mut pass, &block(text), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(text), SLOT, &root());
 
         assert!(matches!(ops[0], DrawOp::FillPath { path: PathData::RoundedRect { .. }, .. }));
         assert!(pass.bounds.contains_key(&root().child("box")));
@@ -863,9 +890,105 @@ mod tests {
         let assets = no_assets();
         let mut pass = a_pass(&assets);
 
-        let ops = emit(&mut pass, &block(r#"{"text":"Hi","size":40,"rotation":15}"#), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(r#"{"text":"Hi","size":40,"rotation":15}"#), SLOT, &root());
 
         assert!(matches!(ops[..], [DrawOp::Layer { effect: LayerEffect::Transform(_), .. }]));
+    }
+
+    /// The defect this design was scoped around: `bounds` was inserted before
+    /// `decorate` rotated the ops, so a turned caption published the rectangle
+    /// it had *before* the turn — selectable where nothing was drawn, and not
+    /// selectable where it was.
+    #[test]
+    fn a_rotated_caption_publishes_the_box_around_what_was_drawn() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let upright = r#"{"text":"Hi","size":40}"#;
+        let turned = r#"{"text":"Hi","size":40,"rotation":45}"#;
+
+        emit(&mut pass, &block(upright), SLOT, &root());
+        let flat = pass.bounds[&root()];
+        emit(&mut pass, &block(turned), SLOT, &root());
+
+        let published = pass.bounds[&root()];
+        assert_ne!(published, flat, "a 45° turn does not leave the bounding box alone");
+        assert_eq!(
+            published,
+            pass.outlines[&root()].bounds(),
+            "the rect is the box around the corners, so containment holds by construction"
+        );
+    }
+
+    #[test]
+    fn a_rotated_caption_publishes_corners_that_match_the_transform_it_is_drawn_with() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        let (ops, _) =
+            emit(&mut pass, &block(r#"{"text":"Hi","size":40,"rotation":15}"#), SLOT, &root());
+
+        let [DrawOp::Layer { effect: LayerEffect::Transform(drawn), .. }] = ops[..] else {
+            panic!("a rotated caption is one transformed group");
+        };
+        // Undoing the transform the ops are drawn with must leave the published
+        // corners axis-aligned. Rebuilding the quad from `emit`'s own arithmetic
+        // instead would agree with the code by construction rather than by being
+        // right — and comparing the two float paths directly only measures
+        // rounding.
+        let back = drawn.inverted().expect("a rotation is invertible");
+        let [top_left, top_right, _, bottom_left] =
+            pass.outlines[&root()].0.map(|corner| back.apply(corner));
+        assert!(
+            (top_left.y - top_right.y).abs() < 0.01 && (top_left.x - bottom_left.x).abs() < 0.01,
+            "published and drawn disagree about the angle: un-turning left {top_left:?}, \
+             {top_right:?}, {bottom_left:?} out of square"
+        );
+    }
+
+    #[test]
+    fn an_upright_caption_publishes_no_corners() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        emit(&mut pass, &block(r#"{"text":"Hi","size":40}"#), SLOT, &root());
+
+        assert!(pass.outlines.is_empty(), "sparse: nothing is turned");
+    }
+
+    #[test]
+    fn a_rotated_box_publishes_its_own_corners_beside_the_blocks() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let text = r##"{"text":"Hi","size":40,"rotation":20,"box":{"fill":"#FF0000"}}"##;
+
+        emit(&mut pass, &block(text), SLOT, &root());
+
+        assert!(pass.outlines.contains_key(&root().child("box")), "the box is selectable too");
+        assert_eq!(
+            pass.bounds[&root().child("box")],
+            pass.outlines[&root().child("box")].bounds()
+        );
+    }
+
+    /// A glass panel is a *drawing* input and is emitted outside the block's
+    /// rotation, so it keeps the box's own rectangle — which is why it no longer
+    /// reads the published hit-test rect.
+    #[test]
+    fn a_rotated_glass_box_frosts_its_own_rectangle_not_its_bounding_box() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+        let text = r##"{"text":"Hi","size":40,"rotation":30,"box":{"fill":"#FF0000","glass":"frosted"}}"##;
+
+        let (_, panel) = emit(&mut pass, &block(text), SLOT, &root());
+
+        let Some((PathData::RoundedRect { rect, .. }, _)) = panel else {
+            panic!("a glass box hands back the panel to frost");
+        };
+        let published = pass.bounds[&root().child("box")];
+        assert!(
+            rect.w < published.w && rect.h < published.h,
+            "frosting {rect:?} rather than the larger box {published:?} around it"
+        );
     }
 
     #[test]
@@ -873,7 +996,7 @@ mod tests {
         let assets = no_assets();
         let mut pass = a_pass(&assets);
 
-        let ops = emit(&mut pass, &block(r#"{"text":"Hi","size":40,"shadow":"soft"}"#), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(r#"{"text":"Hi","size":40,"shadow":"soft"}"#), SLOT, &root());
 
         assert!(matches!(ops[0], DrawOp::Layer { .. }), "the shadow is drawn under the text");
         assert!(matches!(ops.last(), Some(DrawOp::Glyphs(_))));
@@ -885,7 +1008,7 @@ mod tests {
         let mut pass = a_pass(&assets);
         let text = r##"{"text":"Hi","size":40,"fill":{"type":"gradient","stops":[{"color":"#FF0000","at":0},{"color":"#0000FF","at":1}],"angle":90}}"##;
 
-        let ops = emit(&mut pass, &block(text), SLOT, &root());
+        let (ops, _) = emit(&mut pass, &block(text), SLOT, &root());
 
         let GlyphColor::Monochrome(Paint::LinearGradient { .. }) = &glyph_runs(&ops)[0].color else {
             panic!("expected the run to carry the gradient");
@@ -897,7 +1020,7 @@ mod tests {
         let assets = no_assets();
         let mut pass = a_pass(&assets);
         let mut measured = |json: &str| {
-            let ops = emit(&mut pass, &block(json), SLOT, &root());
+            let (ops, _) = emit(&mut pass, &block(json), SLOT, &root());
             glyph_runs(&ops)[0].bounds.w
         };
 

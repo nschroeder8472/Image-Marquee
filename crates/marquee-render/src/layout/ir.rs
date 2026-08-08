@@ -12,6 +12,12 @@
 
 use marquee_scene::{Degrees, PatternKind, Point, Rect, Rgba, Seed, SizePx};
 
+/// The corner quad lives in `marquee-scene`, beside `Rect` and `Point` and for
+/// the same reason: it crosses to TypeScript, so its schema is generated there.
+/// Re-exported so the IR still reads as the one place the drawing vocabulary is
+/// defined, and so no call site had to move with it.
+pub use marquee_scene::Quad;
+
 use crate::assets::AssetId;
 use crate::fonts::{FontId, PositionedGlyph};
 
@@ -357,25 +363,6 @@ impl PathData {
     }
 }
 
-/// Four corners, clockwise from top-left. The shape a rotated device or a glare
-/// highlight becomes once its transform has been applied.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Quad(pub [Point; 4]);
-
-impl Quad {
-    pub fn bounds(&self) -> Rect {
-        let xs = self.0.map(|p| p.x);
-        let ys = self.0.map(|p| p.y);
-        let min = |values: [f32; 4]| values.iter().copied().fold(f32::INFINITY, f32::min);
-        let max = |values: [f32; 4]| values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        Rect::new(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
-    }
-
-    fn translated(self, dx: f32, dy: f32) -> Self {
-        Self(self.0.map(|p| Point { x: p.x + dx, y: p.y + dy }))
-    }
-}
-
 /// A 2D affine transform, row-major: `[a c e; b d f]`, the same layout
 /// `tiny-skia` and SVG use.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -438,16 +425,18 @@ impl Affine {
         }
     }
 
+    /// The transformed rectangle's four corners, in its own order.
+    ///
+    /// The shape itself, where [`Self::map_rect`] gives the box around it — so
+    /// the two cannot disagree about what was transformed.
+    pub fn map_quad(self, rect: Rect) -> Quad {
+        Quad(Quad::of(rect).0.map(|corner| self.apply(corner)))
+    }
+
     /// The axis-aligned box containing the transformed rectangle. Wider than
     /// the shape itself once rotation is involved, which is what bounds are for.
     pub fn map_rect(self, rect: Rect) -> Rect {
-        let corners = [
-            Point { x: rect.x, y: rect.y },
-            Point { x: rect.right(), y: rect.y },
-            Point { x: rect.right(), y: rect.bottom() },
-            Point { x: rect.x, y: rect.bottom() },
-        ];
-        Quad(corners.map(|corner| self.apply(corner))).bounds()
+        self.map_quad(rect).bounds()
     }
 
     /// `None` when the transform collapses the plane — a zero scale.

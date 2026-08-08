@@ -14,11 +14,14 @@
 
 import type { DragSession, EditModel } from '../edit';
 import { isRejected } from '../edit';
-import type { Rect } from '../scene/generated';
+import type { Quad, Rect } from '../scene/generated';
 import {
   DEFAULT_SNAP,
+  centroid,
+  cornersOf,
   hitTest,
   hitTestRegion,
+  shapeOf,
   snap,
   type Guide,
   type HandleKind,
@@ -30,12 +33,21 @@ import {
 interface Binding {
   /** The slot the gesture opens on. */
   path: string;
-  apply(from: Rect, delta: Point, start: Point, at: Point, opening: unknown): unknown;
+  /**
+   * `centre` is the shape's own middle, not the middle of the box around it —
+   * a turned device's bounding box has a different centre, and a rotation about
+   * it would swing the device instead of spinning it.
+   */
+  apply(from: Rect, centre: Point, delta: Point, start: Point, at: Point, opening: unknown): unknown;
 }
 
 export interface CanvasInteraction {
   setBounds(bounds: Readonly<Record<string, Rect>>): void;
   readonly bounds: Readonly<Record<string, Rect>>;
+
+  /** The corners of whatever is turned. Sparse; everything else uses its rect. */
+  setOutlines(outlines: Readonly<Record<string, Quad>>): void;
+  readonly outlines: Readonly<Record<string, Quad>>;
 
   hitTest(at: Point): string | null;
   hitTestRegion(band: Rect): string[];
@@ -59,6 +71,7 @@ export function createCanvasInteraction(edit: EditModel): CanvasInteraction {
 
 class BoundsCanvasInteraction implements CanvasInteraction {
   #bounds: Readonly<Record<string, Rect>> = {};
+  #outlines: Readonly<Record<string, Quad>> = {};
   #snap: SnapConfig = DEFAULT_SNAP;
   #guides: Guide[] = [];
   #live:
@@ -66,6 +79,7 @@ class BoundsCanvasInteraction implements CanvasInteraction {
         session: DragSession;
         binding: Binding;
         from: Rect;
+        centre: Point;
         start: Point;
         opening: unknown;
         moved: boolean;
@@ -78,6 +92,10 @@ class BoundsCanvasInteraction implements CanvasInteraction {
     return this.#bounds;
   }
 
+  get outlines(): Readonly<Record<string, Quad>> {
+    return this.#outlines;
+  }
+
   get guides(): readonly Guide[] {
     return this.#guides;
   }
@@ -86,12 +104,16 @@ class BoundsCanvasInteraction implements CanvasInteraction {
     this.#bounds = bounds;
   }
 
+  setOutlines(outlines: Readonly<Record<string, Quad>>): void {
+    this.#outlines = outlines;
+  }
+
   setSnapConfig(config: SnapConfig): void {
     this.#snap = config;
   }
 
   hitTest(at: Point): string | null {
-    return hitTest(this.#bounds, at);
+    return hitTest(this.#bounds, this.#outlines, at);
   }
 
   hitTestRegion(band: Rect): string[] {
@@ -116,6 +138,7 @@ class BoundsCanvasInteraction implements CanvasInteraction {
       session: started,
       binding,
       from,
+      centre: centroid(shapeOf(path, this.#bounds, this.#outlines) ?? cornersOf(from)),
       start: at,
       moved: false,
       /**
@@ -151,7 +174,9 @@ class BoundsCanvasInteraction implements CanvasInteraction {
       delta = { x: snapped.at.x - live.from.x, y: snapped.at.y - live.from.y };
     }
 
-    live.session.update(live.binding.apply(live.from, delta, live.start, at, live.opening));
+    live.session.update(
+      live.binding.apply(live.from, live.centre, delta, live.start, at, live.opening),
+    );
   }
 
   /**
@@ -227,15 +252,14 @@ function bindingFor(handle: HandleKind, path: string): Binding | undefined {
     case 'move':
       return {
         path: `${path}/position`,
-        apply: (from, delta) => ({ x: from.x + delta.x, y: from.y + delta.y }),
+        apply: (from, _centre, delta) => ({ x: from.x + delta.x, y: from.y + delta.y }),
       };
 
     case 'scale-corner':
       return device
         ? {
             path: `${path}/scale`,
-            apply: (from, _delta, start, at, opening) => {
-              const centre = { x: from.x + from.w / 2, y: from.y + from.h / 2 };
+            apply: (_from, centre, _delta, start, at, opening) => {
               const ratio = distance(centre, at) / Math.max(distance(centre, start), 1);
               return round((typeof opening === 'number' ? opening : 1) * ratio, 3);
             },
@@ -246,8 +270,7 @@ function bindingFor(handle: HandleKind, path: string): Binding | undefined {
       return device
         ? {
             path: `${path}/pose`,
-            apply: (from, _delta, start, at, opening) => {
-              const centre = { x: from.x + from.w / 2, y: from.y + from.h / 2 };
+            apply: (_from, centre, _delta, start, at, opening) => {
               const turned = degrees(centre, at) - degrees(centre, start);
               const angles = anglesOf(opening);
               return { ...angles, rotateZ: round(angles.rotateZ + turned, 2) };
@@ -255,8 +278,7 @@ function bindingFor(handle: HandleKind, path: string): Binding | undefined {
           }
         : {
             path: `${path}/rotation`,
-            apply: (from, _delta, start, at, opening) => {
-              const centre = { x: from.x + from.w / 2, y: from.y + from.h / 2 };
+            apply: (_from, centre, _delta, start, at, opening) => {
               const turned = degrees(centre, at) - degrees(centre, start);
               return round((typeof opening === 'number' ? opening : 0) + turned, 2);
             },
@@ -270,7 +292,7 @@ function bindingFor(handle: HandleKind, path: string): Binding | undefined {
       return device
         ? {
             path: `${path}/pose`,
-            apply: (_from, delta, _start, _at, opening) => {
+            apply: (_from, _centre, delta, _start, _at, opening) => {
               const angles = anglesOf(opening);
               return {
                 ...angles,

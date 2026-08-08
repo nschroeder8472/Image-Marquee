@@ -13,7 +13,8 @@
 use std::collections::BTreeMap;
 
 use marquee_scene::{
-    ConcreteValue, DeviceId, Diagnostic, JsonPointer, LocaleId, Provenance, Rect, SizePx, Suggestion,
+    ConcreteValue, DeviceId, Diagnostic, JsonPointer, LocaleId, Provenance, Quad, Rect, SizePx,
+    Suggestion,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,13 @@ pub struct PreviewResponse {
     /// Pointer addressing it. The main thread owns no bitmap and no layout, so
     /// hit-testing and snapping read these.
     pub bounds: BTreeMap<String, Rect>,
+    /// The true corners of the elements that are *turned*, keyed as `bounds` is.
+    ///
+    /// Always present, often empty — an absent field and "nothing on this sheet
+    /// is turned" must not be the same value, or a stale worker reads as a flat
+    /// document. Since Phase 4 the rectangle above has described something that
+    /// is no longer a rectangle, and the host owns no layout to work it out.
+    pub outlines: BTreeMap<String, Quad>,
     /// What layout worked out, chiefly `autoFit` sizes. Feeds §8.2's
     /// expansion-on-touch without a second round trip.
     pub computed: BTreeMap<String, ConcreteValue>,
