@@ -20,7 +20,7 @@ import type { Gallery, GalleryCard, PreparedTemplate } from '../gallery';
 import type { PaletteSuggestion } from '../render';
 import { frameOf as frameOfPointer } from '../pointer';
 import type { ProjectBridge, ProjectInfo, SceneChanged } from '../bridge';
-import type { Diagnostic, DeviceSpec, Rect, Scene } from '../scene/generated';
+import type { Diagnostic, DeviceSpec, Quad, Rect, Scene } from '../scene/generated';
 import type { Autosave, SceneStore } from '../scene';
 import { startAutosave } from '../scene';
 import { collectUploads, createExportPool } from '../render';
@@ -85,6 +85,8 @@ export class Editor {
    */
   /** Mirrored so the overlay redraws when a preview republishes them. */
   bounds = $state<Readonly<Record<string, Rect>>>({});
+  /** The same, for the elements a rectangle cannot describe. Usually empty. */
+  outlines = $state<Readonly<Record<string, Quad>>>({});
   editState = $state<EditState>({
     selection: new Set(),
     canUndo: false,
@@ -172,7 +174,9 @@ export class Editor {
       // hit-testing against a layout older than the pixels underneath it.
       parts.session.onPreviewMeta((meta) => {
         this.canvas.setBounds(meta.bounds);
+        this.canvas.setOutlines(meta.outlines);
         this.bounds = meta.bounds;
+        this.outlines = meta.outlines;
       }),
       this.edit.subscribe((state) => {
         this.editState = state;

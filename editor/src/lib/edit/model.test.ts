@@ -87,7 +87,7 @@ function fakeSession(overrides: Partial<RenderSession> = {}) {
     /** A preview finished, carrying what layout worked out. */
     painted(computed: PreviewMeta['computed']) {
       for (const listener of meta) {
-        listener({ bounds: {}, computed });
+        listener({ bounds: {}, outlines: {}, computed });
       }
     },
   };

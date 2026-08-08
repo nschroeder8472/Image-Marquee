@@ -306,6 +306,44 @@ impl Rect {
     }
 }
 
+/// Four corners, clockwise from the shape's own top-left. What a rotated device
+/// or a turned caption becomes once its transform has been applied.
+///
+/// Here rather than in the renderer's IR for the same reason `Rect` and `Point`
+/// are: it crosses to TypeScript, so its schema is generated rather than
+/// hand-written, which needs a home the schema emitter can see.
+///
+/// The order is the shape's own, never the screen's — corner 0 is the same
+/// physical corner at every angle, which is what lets a handle stay on the
+/// corner it was placed on when a device turns past 90°.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Quad(pub [Point; 4]);
+
+impl Quad {
+    /// A rectangle's own corners, in that order. The identity case, so an
+    /// unturned element takes the same path as a turned one.
+    pub fn of(rect: Rect) -> Self {
+        Self([
+            Point { x: rect.x, y: rect.y },
+            Point { x: rect.right(), y: rect.y },
+            Point { x: rect.right(), y: rect.bottom() },
+            Point { x: rect.x, y: rect.bottom() },
+        ])
+    }
+
+    pub fn bounds(&self) -> Rect {
+        let xs = self.0.map(|p| p.x);
+        let ys = self.0.map(|p| p.y);
+        let min = |values: [f32; 4]| values.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = |values: [f32; 4]| values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        Rect::new(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+    }
+
+    pub fn translated(self, dx: f32, dy: f32) -> Self {
+        Self(self.0.map(|p| Point { x: p.x + dx, y: p.y + dy }))
+    }
+}
+
 /// Four-sided inset in pixels: margins, padding, source trim.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Inset {
@@ -1078,5 +1116,42 @@ mod tests {
         let inset = Inset { top: 10.0, right: 20.0, bottom: 30.0, left: 40.0 };
 
         assert_eq!(FRAME.deflated(inset), Rect::new(40.0, 10.0, 40.0, 160.0));
+    }
+
+    #[test]
+    fn a_rects_corners_run_clockwise_from_its_top_left() {
+        // The order every producer and consumer relies on: a handle placed on
+        // corner 2 is on the same physical corner however the shape is turned.
+        assert_eq!(
+            Quad::of(FRAME).0,
+            [
+                Point { x: 0.0, y: 0.0 },
+                Point { x: 100.0, y: 0.0 },
+                Point { x: 100.0, y: 200.0 },
+                Point { x: 0.0, y: 200.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_quads_bounds_cover_every_corner_of_a_turned_shape() {
+        let turned = Quad([
+            Point { x: 50.0, y: 0.0 },
+            Point { x: 100.0, y: 50.0 },
+            Point { x: 50.0, y: 100.0 },
+            Point { x: 0.0, y: 50.0 },
+        ]);
+
+        assert_eq!(turned.bounds(), Rect::new(0.0, 0.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn a_rects_quad_has_the_rects_own_bounds() {
+        assert_eq!(Quad::of(FRAME).bounds(), FRAME);
+    }
+
+    #[test]
+    fn translating_moves_every_corner() {
+        assert_eq!(Quad::of(FRAME).translated(5.0, -5.0), Quad::of(FRAME.translated(5.0, -5.0)));
     }
 }

@@ -14,7 +14,7 @@
    */
   import type { Editor } from '../app/editor.svelte';
   import type { Rect } from '../scene/generated';
-  import type { HandleKind, Point } from './geometry';
+  import { cornersOf, handleAnchors, type Corners, type HandleKind, type Point } from './geometry';
 
   interface Props {
     editor: Editor;
@@ -38,6 +38,8 @@
    * missing, with each half working perfectly in isolation.
    */
   const bounds = $derived(editor.bounds);
+  /** Sparse, and read from the same mirror for the same reason as `bounds`. */
+  const outlines = $derived(editor.outlines);
   const frameRect = $derived(bounds[`/frames/${frame}`]);
   const selection = $derived(editor.editState.selection);
 
@@ -47,9 +49,9 @@
    * smallest one under the pointer, so the inner one wins a click.
    */
   const mine = $derived(
-    Object.entries(bounds).filter(([path]) =>
-      path.startsWith(`/frames/${frame}/`),
-    ),
+    Object.entries(bounds)
+      .filter(([path]) => path.startsWith(`/frames/${frame}/`))
+      .map(([path, rect]) => [path, outlines[path] ?? cornersOf(rect)] as const),
   );
 
   /** Sheet pixels per client pixel, from the frame's own rect and the box on screen. */
@@ -76,6 +78,38 @@
     const top = ((rect.y - frameRect.y) / frameRect.h) * 100;
     return `left:${left}%;top:${top}%;width:${(rect.w / frameRect.w) * 100}%;height:${(rect.h / frameRect.h) * 100}%`;
   }
+
+  /** A sheet-space point as a percentage position inside this frame's overlay. */
+  function at(point: Point): { left: number; top: number } {
+    if (!frameRect) {
+      return { left: 0, top: 0 };
+    }
+    return {
+      left: ((point.x - frameRect.x) / frameRect.w) * 100,
+      top: ((point.y - frameRect.y) / frameRect.h) * 100,
+    };
+  }
+
+  /** An outline as an SVG polygon, in the same percentage space. */
+  function polygon(shape: Corners): string {
+    return shape.map((corner) => `${at(corner).left},${at(corner).top}`).join(' ');
+  }
+
+  /**
+   * A handle, pinned to its anchor and pushed clear of the shape.
+   *
+   * The standoff is in client pixels rather than sheet units, so a handle keeps
+   * its size and its gap at every zoom — which is why `handleAnchors` hands back
+   * a direction instead of a position it has already offset.
+   */
+  function pin(anchor: { at: Point; out: Point }): string {
+    const { left, top } = at(anchor.at);
+    const push = `translate(-50%, -50%) translate(${anchor.out.x * STANDOFF}px, ${anchor.out.y * STANDOFF}px)`;
+    return `left:${left}%;top:${top}%;transform:${push}`;
+  }
+
+  /** How far outside the shape a handle sits, in client pixels. */
+  const STANDOFF = 14;
 
   function down(event: PointerEvent) {
     if (!frameRect) {
@@ -152,29 +186,41 @@
     abandonable whether or not this overlay happens to hold focus, and during a
     pointer drag it usually does not.
   -->
-  {#each mine as [path, rect] (path)}
+  <!--
+    One SVG for every outline in the frame. A polygon rather than a CSS outline
+    because a turned element is not a box — and an unturned one is the same
+    polygon through its own four corners, so there is no second path to keep in
+    step. `viewBox` is the percentage space `place` already works in.
+  -->
+  <svg class="outlines" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+    {#each mine as [path, shape] (path)}
+      <polygon class={selection.has(path) ? 'selected' : 'hoverable'} points={polygon(shape)} />
+    {/each}
+  </svg>
+
+  {#each mine as [path, shape] (path)}
     {#if selection.has(path)}
-      <div class="selected" style={place(rect)}>
+      {@const anchors = handleAnchors(shape)}
+      <button
+        class="handle corner"
+        aria-label="Scale"
+        style={pin(anchors.scale)}
+        onpointerdown={(event) => grab('scale-corner', path, event)}
+      ></button>
+      <button
+        class="handle rotate"
+        aria-label="Rotate"
+        style={pin(anchors.rotate)}
+        onpointerdown={(event) => grab('rotate', path, event)}
+      ></button>
+      {#if path.endsWith('/device')}
         <button
-          class="handle corner"
-          aria-label="Scale"
-          onpointerdown={(event) => grab('scale-corner', path, event)}
+          class="handle tilt"
+          aria-label="Tilt"
+          style={pin(anchors.tilt)}
+          onpointerdown={(event) => grab('tilt-gizmo', path, event)}
         ></button>
-        <button
-          class="handle rotate"
-          aria-label="Rotate"
-          onpointerdown={(event) => grab('rotate', path, event)}
-        ></button>
-        {#if path.endsWith('/device')}
-          <button
-            class="handle tilt"
-            aria-label="Tilt"
-            onpointerdown={(event) => grab('tilt-gizmo', path, event)}
-          ></button>
-        {/if}
-      </div>
-    {:else}
-      <div class="hoverable" style={place(rect)}></div>
+      {/if}
     {/if}
   {/each}
 
@@ -203,20 +249,36 @@
     inset: 0;
     touch-action: none;
   }
-  .selected,
-  .hoverable,
   .guide,
   .band {
     position: absolute;
   }
-  .hoverable {
-    outline: 1px solid transparent;
+  /*
+    The outlines layer never takes a pointer event: hit-testing is `hitTest`
+    against the published shapes, not the DOM, so a polygon that swallowed
+    clicks would answer with paint order instead of with area.
+  */
+  .outlines {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    overflow: visible;
   }
-  .hoverable:hover {
-    outline-color: #5b8cff80;
+  .outlines polygon {
+    fill: none;
+    /* The viewBox is 100×100 and stretched, so a plain width would scale with
+       the frame's aspect. `vector-effect` keeps the line at device pixels. */
+    vector-effect: non-scaling-stroke;
+  }
+  .hoverable {
+    stroke: transparent;
+    stroke-width: 1;
   }
   .selected {
-    outline: 1.5px solid #5b8cff;
+    stroke: #5b8cff;
+    stroke-width: 1.5;
   }
   .handle {
     position: absolute;
@@ -228,22 +290,12 @@
     background: #5b8cff;
     cursor: grab;
   }
-  .corner {
-    right: -5px;
-    bottom: -5px;
-  }
-  .rotate {
-    left: 50%;
-    top: -18px;
-    transform: translateX(-50%);
+  .rotate,
+  .tilt {
     border-radius: 50%;
   }
   .tilt {
-    left: 50%;
-    bottom: -18px;
-    transform: translateX(-50%);
     background: #ffd479;
-    border-radius: 50%;
   }
   .guide {
     background: #ff6ec7;

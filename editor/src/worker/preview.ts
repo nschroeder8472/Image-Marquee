@@ -108,6 +108,7 @@ function apply(session: MarqueeSession, message: ToWorker): void {
         seq: response.seq,
         painted: response.painted,
         bounds: response.bounds,
+        outlines: response.outlines,
         computed: response.computed,
       });
       return;

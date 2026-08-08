@@ -73,6 +73,9 @@ pub(crate) fn emit<S: AssetSource>(
     ops.extend(body);
 
     pass.bounds.insert(at.clone(), outline(&placement, projection.as_ref(), pose, thickness));
+    if let Some(corners) = shape(&placement, projection.as_ref(), pose) {
+        pass.outlines.insert(at.clone(), corners);
+    }
     ops
 }
 
@@ -493,6 +496,27 @@ fn outline(
     }
 }
 
+/// The device's true corners, or `None` where it is square-on and the rectangle
+/// [`outline`] publishes already says everything.
+///
+/// The posed arm is the **front face**, not a hull of the face and the side
+/// faces `outline` unions in: a hull is a variable-length polygon, and the strip
+/// it would add is the extrusion — around 2% of the body's width. What the
+/// editor draws a selection around is the screen the author is looking at.
+fn shape(
+    placement: &Placement,
+    projection: Option<&Projection>,
+    pose: Option<PoseAngles>,
+) -> Option<Quad> {
+    match (projection, roll(pose)) {
+        (Some(projection), _) => Some(projection.face()),
+        (None, Some(degrees)) => {
+            Some(Affine::rotate_about(degrees, placement.body.center()).map_quad(placement.body))
+        }
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,6 +843,52 @@ mod tests {
             bounds.y <= corners.y + 0.01 && bounds.bottom() >= corners.bottom() - 0.01,
             "vertically: hit-testing {bounds:?} against a device at {corners:?}"
         );
+    }
+
+    #[test]
+    fn a_posed_device_publishes_the_face_it_actually_draws() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        let ops = emit(&mut pass, &element(TILTED), &a_device(), SLOT, &at());
+
+        let Some(DrawOp::Layer { effect: LayerEffect::Warp(face), .. }) = warped(&ops) else {
+            panic!("a posed device warps one group");
+        };
+        assert_eq!(
+            pass.outlines[&at()],
+            *face,
+            "the outline the editor selects by is the quad the renderer drew onto"
+        );
+    }
+
+    #[test]
+    fn a_rolled_device_publishes_corners_the_bounding_box_only_approximates() {
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        let rolled = r#"{"pose":{"rotateY":0,"rotateX":0,"rotateZ":30,"focal":2000}}"#;
+
+        emit(&mut pass, &element(rolled), &a_device(), SLOT, &at());
+
+        let corners = pass.outlines[&at()];
+        assert_ne!(corners, Quad::of(pass.bounds[&at()]), "a roll is not axis-aligned");
+        assert!(
+            corners.0.iter().any(|corner| corner.y < pass.bounds[&at()].center().y),
+            "the top corners rise above the middle of the box around them"
+        );
+    }
+
+    #[test]
+    fn a_square_on_device_publishes_no_outline() {
+        // Sparse by design: an upright document carries nothing extra on every
+        // repaint, which is what keeps §3.2 a non-question.
+        let assets = no_assets();
+        let mut pass = a_pass(&assets);
+
+        emit(&mut pass, &element("{}"), &a_device(), SLOT, &at());
+
+        assert!(pass.outlines.is_empty(), "a rectangle already says everything");
     }
 
     /// The shape a cast shadow is the silhouette of, dug out of the nest of

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { AssetEntry, FontFaceEntry, ProjectBridge } from '../bridge';
-import type { Diagnostic } from '../scene/generated';
+import type { Diagnostic, Quad } from '../scene/generated';
 import type { FromWorker, PreviewRequest, ToWorker } from './protocol';
 import { createRenderSession, type WorkerLike } from './session';
 
@@ -54,7 +54,7 @@ class FakeWorker implements WorkerLike {
   }
 
   paint(seq: number): void {
-    this.answer({ t: 'previewPainted', seq, painted: [0], bounds: {}, computed: {} });
+    this.answer({ t: 'previewPainted', seq, painted: [0], bounds: {}, outlines: {}, computed: {} });
   }
 
   /** Every question it has been asked — `expandAt` and `validate`. */
@@ -719,6 +719,14 @@ describe('validating a buffer that is not the document', () => {
 
 describe('what a finished preview knew', () => {
   const bounds = { '/frames/0/device': { x: 10, y: 20, w: 300, h: 600 } };
+  const outlines: Record<string, Quad> = {
+    '/frames/0/device': [
+      { x: 40, y: 20 },
+      { x: 310, y: 90 },
+      { x: 280, y: 620 },
+      { x: 10, y: 550 },
+    ],
+  };
   const computed = { '/frames/0/caption/size': { number: 44 } };
 
   it('publishes bounds and computed values to whoever is listening', () => {
@@ -732,10 +740,11 @@ describe('what a finished preview knew', () => {
       seq: worker.previews()[0]!.seq,
       painted: [0],
       bounds,
+      outlines,
       computed,
     });
 
-    expect(seen).toHaveBeenCalledWith({ bounds, computed });
+    expect(seen).toHaveBeenCalledWith({ bounds, outlines, computed });
   });
 
   it('stops publishing to a listener that unsubscribed', () => {
@@ -769,6 +778,7 @@ describe('what a finished preview knew', () => {
       seq: superseded!.seq,
       painted: [0],
       bounds: { '/frames/0/device': { x: 0, y: 0, w: 1, h: 1 } },
+      outlines: {},
       computed: {},
     });
     worker.answer({
@@ -776,10 +786,11 @@ describe('what a finished preview knew', () => {
       seq: worker.previews()[1]!.seq,
       painted: [1],
       bounds,
+      outlines,
       computed,
     });
 
     expect(seen).toHaveBeenCalledTimes(2);
-    expect(seen).toHaveBeenLastCalledWith({ bounds, computed });
+    expect(seen).toHaveBeenLastCalledWith({ bounds, outlines, computed });
   });
 });
